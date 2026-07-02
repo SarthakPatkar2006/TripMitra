@@ -1,9 +1,12 @@
 from fastapi import FastAPI
 from pydantic import BaseModel
 from typing import List, Optional
+from collections import defaultdict
 import math
 
 app = FastAPI()
+
+AVG_SPEED_KMH = 25.0
 
 # --- 1. DATA MODELS ---
 class UserPreferences(BaseModel):
@@ -12,12 +15,15 @@ class UserPreferences(BaseModel):
 
 class Attraction(BaseModel):
     name: str
-    categories: List[str]
+    category: Optional[str] = None
+    categories: List[str] = []
     average_cost: float
     estimated_duration: int
     rating: float
     has_wiki_link: bool = False
-    popularity_score: int = 0   # ✅ Wikidata sitelink count from Node (graded fame signal)
+    popularity: float = 0.0     # Node-computed popularity signal
+    score: float = 0.0          # Node-computed final ranking score - trusted as-is
+    formatted: Optional[str] = None
     latitude: float
     longitude: float
 
@@ -29,87 +35,7 @@ class EngineRequest(BaseModel):
     total_days: int
     daily_time_limit: int
 
-# --- 2. TRIP TYPE -> RELEVANT GEOAPIFY CATEGORY PREFIXES ---
-# NOTE: this must stay in sync with CATEGORY_MAP in the Node controller.
-TRIP_TYPE_CATEGORIES = {
-    "adventure": [
-        "sport", "natural.mountain", "entertainment.activity_park",
-        "camping", "commercial.outdoor_and_sport", "leisure.park"
-    ],
-    "historical": [
-        "tourism.sights", "entertainment.museum", "heritage"
-    ],
-    "nature": [
-        "natural", "leisure.park", "national_park"
-    ],
-    "beach": [
-        "beach", "natural.coastal"
-    ],
-    "religious": [
-        "religion", "tourism.sights.place_of_worship"
-    ],
-    "food": [
-        "catering.restaurant", "catering.cafe"
-    ],
-    "wildlife": [
-        "entertainment.zoo", "national_park", "natural.protected_area"
-    ],
-    "romantic": [
-        "tourism.sights", "leisure.park", "leisure.spa"
-    ],
-    "family": [
-        "tourism.sights", "leisure.park", "entertainment.zoo",
-        "entertainment.aquarium", "entertainment.water_park", "entertainment.theme_park"
-    ],
-    "luxury": [
-        "accommodation.hotel", "catering.restaurant", "leisure.spa"
-    ],
-    "solo": [
-        "tourism.sights", "catering.cafe"
-    ]
-}
-
-# ✅ Subcategories that are minor sights, even when they technically match
-# a trip type at the "exact subcategory" tier. Without this, a war memorial
-# scores identically to a fort under "historical" since both are
-# tourism.sights.* subcategories - this caps how high a minor sight's
-# category-match tier can go, so popularity/rating end up doing the
-# tie-breaking instead of category depth alone.
-MINOR_SUBCATEGORIES = ("memorial", "artwork", "clock", "fountain")
-
-def match_tier(attraction_categories: List[str], trip_type: str) -> float:
-    """
-    Tiered preference match instead of binary 1.0/0.0:
-      1.0  - exact subcategory match on a primary sight (e.g. "tourism.sights.castle")
-      0.7  - exact subcategory match but on a minor sight (e.g. "tourism.sights.memorial")
-      0.6  - parent-level match (e.g. "tourism.sights" for historical)
-      0.0  - no relevant category at all
-    """
-    relevant_prefixes = TRIP_TYPE_CATEGORIES.get(trip_type, [])
-    if not relevant_prefixes:
-        return 0.0
-
-    is_minor = any(
-        any(part in cat for part in MINOR_SUBCATEGORIES)
-        for cat in attraction_categories
-    )
-
-    best = 0.0
-    for cat in attraction_categories:
-        for prefix in relevant_prefixes:
-            if cat == prefix:
-                best = max(best, 0.6)
-            elif cat.startswith(prefix + "."):
-                tier = 0.7 if is_minor else 1.0
-                best = max(best, tier)
-    return best
-
-# --- 3. HELPER FUNCTIONS ---
-def normalize(value, min_val, max_val):
-    if max_val == min_val:
-        return 0
-    return (value - min_val) / (max_val - min_val)
-
+# --- 2. HELPERS ---
 def calculate_distance(lat1, lon1, lat2, lon2):
     R = 6371.0
     lat1_rad = math.radians(lat1)
@@ -123,101 +49,133 @@ def calculate_distance(lat1, lon1, lat2, lon2):
     return R * c
 
 def attraction_to_dict(attr: Attraction):
+    # Point 6: pass through Node's field names untouched - no cost/duration renaming
     return {
         "name": attr.name,
         "latitude": attr.latitude,
         "longitude": attr.longitude,
-        "cost": attr.average_cost,
-        "duration": attr.estimated_duration,
+        "average_cost": attr.average_cost,
+        "estimated_duration": attr.estimated_duration,
         "rating": attr.rating,
+        "score": attr.score,
+        "category": attr.category,
         "categories": attr.categories,
-        "has_wiki_link": attr.has_wiki_link,
-        "popularity_score": attr.popularity_score
+        "formatted": attr.formatted,
+        "popularity": attr.popularity,
+        "has_wiki_link": attr.has_wiki_link
     }
 
-# --- 4. ENDPOINTS ---
+def kmeans_clusters(attractions: List[Attraction], k: int, iterations: int = 15):
+    """
+    Lightweight k-means over lat/lon so each day's stops are drawn from a
+    geographically coherent group (Priority 3, point 13). Deterministic
+    seeding (no randomness) so identical requests produce identical plans.
+    """
+    if k <= 0 or not attractions:
+        return []
+
+    if len(attractions) <= k:
+        clusters = [[a] for a in attractions]
+        clusters += [[] for _ in range(k - len(attractions))]
+        return clusters
+
+    sorted_by_pos = sorted(attractions, key=lambda a: (a.latitude, a.longitude))
+    step = len(sorted_by_pos) / k
+    centroids = [(sorted_by_pos[int(i * step)].latitude, sorted_by_pos[int(i * step)].longitude) for i in range(k)]
+
+    assignment = [0] * len(attractions)
+    for _ in range(iterations):
+        for i, a in enumerate(attractions):
+            best_c, best_d = 0, float("inf")
+            for ci, (clat, clon) in enumerate(centroids):
+                d = calculate_distance(a.latitude, a.longitude, clat, clon)
+                if d < best_d:
+                    best_d = d
+                    best_c = ci
+            assignment[i] = best_c
+
+        sums = [[0.0, 0.0, 0] for _ in range(k)]
+        for i, a in enumerate(attractions):
+            c = assignment[i]
+            sums[c][0] += a.latitude
+            sums[c][1] += a.longitude
+            sums[c][2] += 1
+
+        centroids = [
+            (sums[ci][0] / sums[ci][2], sums[ci][1] / sums[ci][2]) if sums[ci][2] > 0 else centroids[ci]
+            for ci in range(k)
+        ]
+
+    clusters = [[] for _ in range(k)]
+    for i, a in enumerate(attractions):
+        clusters[assignment[i]].append(a)
+    return clusters
+
+# --- 3. ENDPOINTS ---
 @app.get("/")
 async def root():
     return {"message": "TripMitra Optimization Engine is running!"}
 
 @app.post("/generate-plan")
 async def generate_plan(payload: EngineRequest):
-    max_cost = max([a.average_cost for a in payload.attractions] or [1])
-    max_time = max([a.estimated_duration for a in payload.attractions] or [1])
-    # ✅ Normalize popularity within this batch, so a famous fort scores
-    # near 1.0 and an unlinked statue scores 0.0, instead of a flat
-    # 1.0/0.0 split based on merely having any Wikidata link at all.
-    max_popularity = max([a.popularity_score for a in payload.attractions] or [1])
+    # Priority 1: no re-ranking here. Node already scored every attraction
+    # (category fit, popularity, rating, cost all baked into `score`), so
+    # this engine trusts that number instead of recomputing its own.
+    feasible = [a for a in payload.attractions if a.estimated_duration <= payload.daily_time_limit]
 
     trip_type = payload.preferences.interests[0] if payload.preferences.interests else None
 
-    scored_results = []
-    for attr in payload.attractions:
-        pop_score = normalize(attr.popularity_score, 0, max_popularity)
-        rating_score = normalize(attr.rating, 1, 5)
-        cost_penalty = normalize(attr.average_cost, 0, max_cost)
-        time_penalty = normalize(attr.estimated_duration, 0, max_time)
-        pref_match = match_tier(attr.categories, trip_type) if trip_type else 0.0
+    if not feasible:
+        return {
+            "tripSummary": {
+                "totalDays": payload.total_days,
+                "attractionsCovered": 0,
+                "totalEstimatedCost": 0,
+                "tripType": trip_type
+            },
+            "days": [{"dayNumber": d, "route": []} for d in range(1, payload.total_days + 1)]
+        }
 
-        final_score = (
-            (pop_score * 0.30)      # raised - now a real graded fame signal
-            + (pref_match * 0.40)   # slightly reduced so popularity can tip ties
-            + (rating_score * 0.10)
-            - (cost_penalty * 0.30)
-            - (time_penalty * 0.20)
-        )
-        scored_results.append({
-            "attraction": attr,
-            "score": final_score,
-            "pref_match": pref_match
-        })
+    # Point 10, score-scale-agnostic version: rather than a hardcoded absolute
+    # score cutoff (which assumes we know Node's score range), this takes the
+    # top 20% of THIS batch by score as "famous enough to justify the detour."
+    scores_sorted = sorted((a.score for a in feasible), reverse=True)
+    cutoff_idx = max(0, int(len(scores_sorted) * 0.2) - 1)
+    high_score_threshold = scores_sorted[cutoff_idx]
 
-    feasible = [
-        item for item in scored_results
-        if item["attraction"].estimated_duration <= payload.daily_time_limit
-    ]
-
-    preferred = [item for item in feasible if item["pref_match"] > 0]
-    other = [item for item in feasible if item["pref_match"] == 0]
-
-    preferred.sort(key=lambda x: x["score"], reverse=True)
-    other.sort(key=lambda x: x["score"], reverse=True)
-
-    min_needed = payload.total_days * 4
-    shortfall = max(0, min_needed - len(preferred))
-
-    unvisited = preferred + (other[:shortfall] if shortfall > 0 else [])
-
-    print(f"Trip type: {trip_type} | Preferred: {len(preferred)} | Backfilled: {min(shortfall, len(other))} | min_needed: {min_needed}")
-
-    # ✅ DIAGNOSTIC: confirm whether forts/palaces are even present among the
-    # "preferred" pool before the greedy loop runs. Remove this once confirmed.
-    print(
-        "Top 10 preferred by score:",
-        [(p["attraction"].name, round(p["score"], 3), p["attraction"].estimated_duration) for p in preferred[:10]]
+    day_budget = payload.preferences.max_budget / max(payload.total_days, 1)
+    avg_duration = max(
+        15,
+        sum(a.estimated_duration for a in feasible) / len(feasible)
     )
 
+    day_clusters = kmeans_clusters(feasible, payload.total_days)
+    for cluster in day_clusters:
+        cluster.sort(
+            key=lambda x: x.score,
+            reverse=True
+        )
+
+    remaining = list(feasible)
     itinerary = []
-    trip_total_cost = 0
+    trip_total_cost = 0.0
+    soft_budget_cap = payload.preferences.max_budget * 1.05  # Point 16
 
-    AVG_SPEED_KMH = 25.0
-    SCORE_WEIGHT = 1.0
-    # ✅ Normalizes leg_time as a fraction of the day's time budget (0-1
-    # scale) instead of raw minutes, so a 120-min fort isn't penalized ~7x
-    # harder than a 20-min memorial purely because of absolute duration.
-    TIME_COST_WEIGHT = 0.5
-    # ✅ Soft cap on stops per day so the greedy loop doesn't keep stuffing
-    # in cheap, fast minor sights just because they're time-efficient -
-    # this is what was causing 15-20 memorials to fill a single day.
-    MAX_STOPS_PER_DAY = 6
-
-    for day in range(1, payload.total_days + 1):
+    for day_index in range(payload.total_days):
         daily_route = []
         time_spent_today = 0
         current_lat = payload.start_latitude
         current_lon = payload.start_longitude
+        used_categories = defaultdict(int)
 
-        while unvisited and len(daily_route) < MAX_STOPS_PER_DAY:
+        cluster_ids = {id(a) for a in day_clusters[day_index]} if day_index < len(day_clusters) else set()
+
+        # Point 11: stop count follows how much time is actually available
+        # today instead of a fixed constant, bounded so it can't degenerate
+        # into either 20 tiny memorials or 1 forced museum visit.
+        max_stops_today = max(3, min(8, int(payload.daily_time_limit // avg_duration)))
+
+        while remaining and len(daily_route) < max_stops_today:
             remaining_time = payload.daily_time_limit - time_spent_today
             if remaining_time <= 0:
                 break
@@ -226,51 +184,70 @@ async def generate_plan(payload: EngineRequest):
             best_value = float("-inf")
             best_leg_time = 0
 
-            for item in unvisited:
-                attr = item["attraction"]
-                score = item["score"]
-
+            for attr in remaining:
                 dist = calculate_distance(current_lat, current_lon, attr.latitude, attr.longitude)
                 travel_time_mins = (dist / AVG_SPEED_KMH) * 60
                 total_leg_time = travel_time_mins + attr.estimated_duration
 
                 if total_leg_time > remaining_time:
                     continue
-
-                if trip_total_cost + attr.average_cost > payload.preferences.max_budget:
+                if trip_total_cost + attr.average_cost > soft_budget_cap:
+                    continue
+                if dist > 25 and attr.score < high_score_threshold:
                     continue
 
-                time_fraction = total_leg_time / payload.daily_time_limit
-                value = (score * SCORE_WEIGHT) - (time_fraction * TIME_COST_WEIGHT)
+                category_key = attr.category or (attr.categories[0] if attr.categories else "uncategorized")
+                repeat_penalty = 0.15 if used_categories[category_key] >= 2 else 0.0  # Point 8
+                cluster_bonus = 0.15 if id(attr) in cluster_ids else 0.0
+
+                wiki_boost = 0.0
+                if attr.has_wiki_link:
+                    wiki_boost = min(attr.popularity / 100, 0.15)
+
+                cost_ratio = min(
+                    attr.average_cost / max(day_budget, 1),
+                    2
+                )
+                nearby_bonus = 0.08 if dist < 2 else 0.0
+
+                # Point 12
+                value = (
+                    attr.score
+                    - (dist * 0.03)
+                    - (cost_ratio * 0.10)
+                    + (attr.rating * 0.12)
+                    + cluster_bonus
+                    + nearby_bonus
+                    + wiki_boost
+                    - repeat_penalty
+                )
 
                 if value > best_value:
                     best_value = value
-                    best_item = item
+                    best_item = attr
                     best_leg_time = total_leg_time
 
             if best_item is None:
                 break
 
-            best_attr = best_item["attraction"]
-
-            daily_route.append(attraction_to_dict(best_attr))
+            daily_route.append(attraction_to_dict(best_item))
             time_spent_today += best_leg_time
-            trip_total_cost += best_attr.average_cost
+            trip_total_cost += best_item.average_cost
 
-            current_lat = best_attr.latitude
-            current_lon = best_attr.longitude
+            category_key = best_item.category or (best_item.categories[0] if best_item.categories else "uncategorized")
+            used_categories[category_key] += 1
 
-            unvisited.remove(best_item)
+            current_lat = best_item.latitude
+            current_lon = best_item.longitude
 
-        itinerary.append({
-            "dayNumber": day,
-            "route": daily_route
-        })
+            remaining.remove(best_item)
+
+        itinerary.append({"dayNumber": day_index + 1, "route": daily_route})
 
     return {
         "tripSummary": {
             "totalDays": payload.total_days,
-            "attractionsCovered": sum([len(day["route"]) for day in itinerary]),
+            "attractionsCovered": sum(len(day["route"]) for day in itinerary),
             "totalEstimatedCost": trip_total_cost,
             "tripType": trip_type
         },
