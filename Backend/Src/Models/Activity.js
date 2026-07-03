@@ -86,10 +86,26 @@ const activitySchema = new mongoose.Schema(
       default: "",
       trim: true,
     },
+    normalizedTitle: {
+  type: String,
+  trim: true,
+},
   },
   {
     timestamps: true,
   }
 );
-
+activitySchema.index(
+  { itineraryId: 1, normalizedTitle: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      normalizedTitle: { $type: "string" }
+    }
+  }
+);
 export default mongoose.model("Activity", activitySchema);
+// Inside the schema fields:
+
+
+// After schema definition, before export:

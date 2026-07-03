@@ -22,7 +22,11 @@ const itinerarySchema =
       notes: {
         type: String,
         default: ""
-      }
+      },
+      summary: {
+    type: String,
+    default: "",
+},
     },
     {
       timestamps: true

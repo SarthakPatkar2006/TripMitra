@@ -1,36 +1,67 @@
-// import { Router } from "express";
-
-// import {
-//   generatePlan,
-//   getTripItinerary
-// } from "../Controllers/planner.controller.js";
-
-// import {
-//   protect
-// } from "../Middlewares/auth.middleware.js";
-
-// const router = Router();
-
-// router.post(
-//   "/:id/generate-plan",
-//   protect,
-//   generatePlan
-// );
-// router.get(
-//   "/:id/itinerary",
-//   protect,
-//   getTripItinerary
-// );
-
-// export default router;
 import { Router } from "express";
-import { getTripItinerary } from "../Controllers/planner.controller.js";
+import {
+  getTripItinerary,
+  getRecommendations,
+  createAITrip,
+  getPlaceSummary,
+  replanTripDay,
+  handleCopilotMessage,
+  addCopilotSuggestion
+} from "../Controllers/planner.controller.js";
+
 import { protect } from "../Middlewares/auth.middleware.js";
 
 const router = Router();
 
-// React calls: GET /api/planner/12345
-// This route strictly matches that exact URL!
+/*
+ * GET /api/planner/:id/recommendations?page=1&limit=20
+ */
+router.get(
+  "/:id/recommendations",
+  protect,
+  getRecommendations
+);
+
+/*
+ * POST /api/planner/:id/create-ai-trip
+ */
+router.post(
+  "/:id/create-ai-trip",
+  protect,
+  createAITrip
+);
+
+/*
+ * POST /api/planner/:id/replan
+ */
+router.post(
+  "/:id/replan",
+  protect,
+  replanTripDay
+);
+
+/*
+ * POST /api/planner/place-summary
+ */
+router.post(
+  "/place-summary",
+  protect,
+  getPlaceSummary
+);
+
+/*
+ * GET /api/planner/:id
+ */
+router.post(
+  "/:id/copilot",
+  protect,
+  handleCopilotMessage
+);
+router.post(
+  "/:id/add-suggestion",
+  protect,
+  addCopilotSuggestion
+);
 router.get(
   "/:id",
   protect,

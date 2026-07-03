@@ -78,8 +78,45 @@ const tripSchema = new mongoose.Schema(
       type: Number,
       default: 1,
       min: 1
-    }
+    },
+    aiGenerated: {
+    type: Boolean,
+    default: false,
+},
+
+plannerVersion: {
+    type: String,
+    default: "v2",
+},
+
+tripSummary: {
+    totalDays: {
+        type: Number,
+        default: 0,
+    },
+
+    attractionsCovered: {
+        type: Number,
+        default: 0,
+    },
+
+    totalEstimatedCost: {
+        type: Number,
+        default: 0,
+    },
+
+    tripType: {
+        type: String,
+        default: "",
+    },
+},
+
+aiScore: {
+    type: Number,
+    default: 0,
+},
   },
+  
   {
     timestamps: true
   }
