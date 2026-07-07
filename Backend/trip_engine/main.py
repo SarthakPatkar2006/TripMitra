@@ -25,16 +25,12 @@ AVG_SPEED_KMH = 25.0
 EARTH_RADIUS_KM = 6371.0
 EPS = 1e-9
 
-# Road-matrix infrastructure.
-# Uses OSRM Table API when ROAD_MATRIX_ENABLED=true and httpx is installed.
-# Redis caches each directed edge. Any provider/cache failure falls back safely.
 ROAD_MATRIX_ENABLED = os.getenv("ROAD_MATRIX_ENABLED", "true").lower() == "true"
 ROAD_MATRIX_BASE_URL = os.getenv("ROAD_MATRIX_BASE_URL", "https://router.project-osrm.org")
 REDIS_URL = os.getenv("REDIS_URL", "")
 MATRIX_EDGE_TTL_SECONDS = int(os.getenv("MATRIX_EDGE_TTL_SECONDS", "604800"))
 ROAD_MATRIX_TIMEOUT_SECONDS = float(os.getenv("ROAD_MATRIX_TIMEOUT_SECONDS", "20"))
 
-# Objective weights. Keep centralized so experiments are measurable.
 W_TRAVEL = 1.00
 W_DISTANCE = 0.25
 W_BUDGET = 4.00
@@ -42,6 +38,9 @@ W_OVERLOAD = 5.00
 W_TIME_WINDOW = 8.00
 W_BACKTRACK = 0.35
 W_UNCOVERED = 3.00
+W_PREFERRED = 2.00
+
+MINIMIZE_TRAVEL_MULTIPLIER = 1.5  # applied to travel_weight when constraints.minimize_travel is set
 
 
 # ============================================================
@@ -65,16 +64,14 @@ class Attraction(BaseModel):
     has_wiki_link: bool = False
     popularity: float = 0.0
 
-    # Optional upstream relevance signal. It never overrides feasibility.
     score: float = 0.0
 
     formatted: Optional[str] = None
     latitude: float
     longitude: float
 
-    # Optional scheduling constraints. Existing Node payloads remain valid.
-    opening_time: Optional[str] = None   # "09:00"
-    closing_time: Optional[str] = None   # "18:30"
+    opening_time: Optional[str] = None
+    closing_time: Optional[str] = None
 
 
 class LockedActivity(BaseModel):
@@ -94,6 +91,10 @@ class LockedActivity(BaseModel):
     opening_time: Optional[str] = None
     closing_time: Optional[str] = None
 
+    # Exact 0-based slot within the target day's route. When omitted,
+    # locked activities are placed in the order they were sent, starting at 0.
+    position: Optional[int] = None
+
 
 class ReplanConstraints(BaseModel):
     target_day: Optional[int] = None
@@ -111,14 +112,12 @@ class EngineRequest(BaseModel):
     preferences: UserPreferences
     attractions: List[Attraction]
 
-    # Actual trip origin. For Nashik -> Pune, send Nashik coordinates.
     start_latitude: float
     start_longitude: float
 
     total_days: int
     daily_time_limit: int
 
-    # Optional clock window. Backward compatible with existing payload.
     day_start_time: str = "09:00"
     day_end_time: Optional[str] = None
 
@@ -211,7 +210,25 @@ def get_effective_budget(max_budget: float, constraints: Optional[ReplanConstrai
     return max_budget * clamp(constraints.budget_multiplier, 0.1, 2.0)
 
 
-def attraction_to_dict(attr: Attraction) -> Dict[str, Any]:
+def get_effective_travel_weight(constraints: Optional[ReplanConstraints]) -> float:
+    if constraints and constraints.minimize_travel:
+        return W_TRAVEL * MINIMIZE_TRAVEL_MULTIPLIER
+    return W_TRAVEL
+
+
+def normalized_budget_violation(total_cost: float, budget: float) -> float:
+    """
+    Expresses budget overrun as a percentage of budget rather than a raw
+    currency amount, so it's comparable in scale to the other (dimensionless)
+    penalty terms in the objective.
+    """
+    if budget <= EPS:
+        return total_cost
+
+    return (max(0.0, total_cost - budget) / budget) * 100.0
+
+
+def attraction_to_dict(attr: Attraction, locked: bool = False) -> Dict[str, Any]:
     return {
         "name": attr.name,
         "latitude": attr.latitude,
@@ -227,39 +244,46 @@ def attraction_to_dict(attr: Attraction) -> Dict[str, Any]:
         "has_wiki_link": attr.has_wiki_link,
         "opening_time": attr.opening_time,
         "closing_time": attr.closing_time,
-        "locked": False,
+        "locked": locked,
     }
 
 
-def locked_activity_to_dict(activity: LockedActivity) -> Dict[str, Any]:
-    return {
-        "activity_id": activity.activity_id,
-        "name": activity.name,
-        "latitude": activity.latitude,
-        "longitude": activity.longitude,
-        "average_cost": activity.average_cost,
-        "estimated_duration": activity.estimated_duration,
-        "rating": 0.0,
-        "score": 0.0,
-        "category": activity.category,
-        "categories": activity.categories,
-        "formatted": activity.formatted,
-        "popularity": 0.0,
-        "has_wiki_link": False,
-        "opening_time": activity.opening_time,
-        "closing_time": activity.closing_time,
-        "locked": True,
-    }
+def locked_activity_to_pseudo_attraction(
+    activity: LockedActivity,
+    fallback_latitude: float,
+    fallback_longitude: float,
+) -> Attraction:
+    return Attraction(
+        name=activity.name,
+        category=activity.category,
+        categories=activity.categories,
+        average_cost=activity.average_cost,
+        estimated_duration=max(1, activity.estimated_duration),
+        rating=0.0,
+        has_wiki_link=False,
+        popularity=0.0,
+        score=0.0,
+        formatted=activity.formatted,
+        latitude=(
+            activity.latitude
+            if activity.latitude is not None
+            else fallback_latitude
+        ),
+        longitude=(
+            activity.longitude
+            if activity.longitude is not None
+            else fallback_longitude
+        ),
+        opening_time=activity.opening_time,
+        closing_time=activity.closing_time,
+    )
 
 
 # ============================================================
 # 3. TRAVEL MATRIX
 # ============================================================
 
-def _edge_cache_key(
-    lat1: float, lon1: float, lat2: float, lon2: float
-) -> str:
-    # Directed edge: A->B can differ from B->A on road networks.
+def _edge_cache_key(lat1: float, lon1: float, lat2: float, lon2: float) -> str:
     raw = f"{lat1:.5f},{lon1:.5f}->{lat2:.5f},{lon2:.5f}"
     digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()
     return f"tripmitra:matrix:v1:driving:{digest}"
@@ -345,17 +369,9 @@ async def _cache_edges(
 async def _fetch_osrm_full_matrix(
     points: List[Tuple[float, float]],
 ) -> Optional[Tuple[List[List[float]], List[List[float]]]]:
-    """
-    One OSRM Table request for all origin/POI pairs.
-    Returns road distance km + road duration minutes.
-
-    Public OSRM is appropriate for development/testing, not production SLA.
-    Set ROAD_MATRIX_BASE_URL to your own compatible routing service in production.
-    """
     if not ROAD_MATRIX_ENABLED or httpx is None or len(points) < 2:
         return None
 
-    # OSRM coordinate order is longitude,latitude.
     coordinates = ";".join(f"{lon:.6f},{lat:.6f}" for lat, lon in points)
     url = f"{ROAD_MATRIX_BASE_URL.rstrip('/')}/table/v1/driving/{coordinates}"
 
@@ -424,15 +440,6 @@ async def build_travel_matrix(
     start_latitude: float,
     start_longitude: float,
 ) -> Tuple[List[List[float]], List[List[float]], Dict[str, Any]]:
-    """
-    Matrix strategy:
-      1. Redis directed-edge cache
-      2. OSRM road-time/road-distance matrix
-      3. Haversine + average-speed fallback
-
-    Index 0 = actual trip origin.
-    Index i+1 = attractions[i].
-    """
     points = [(start_latitude, start_longitude)] + [
         (a.latitude, a.longitude) for a in attractions
     ]
@@ -506,10 +513,6 @@ def initial_seed_indices(
     start_latitude: float,
     start_longitude: float,
 ) -> List[int]:
-    """
-    Deterministic farthest-point seeding.
-    Better than arbitrary K-means initialization and keeps clusters spread out.
-    """
     if not attractions:
         return []
 
@@ -545,16 +548,6 @@ def capacity_aware_partition(
     start_latitude: float,
     start_longitude: float,
 ) -> List[List[int]]:
-    """
-    Greedy capacitated geographic partition.
-
-    Unlike plain K-means, assignment cost includes:
-    - geographic distance to day centroid
-    - projected daily duration overload
-    - mild load-balance penalty
-
-    Returns attraction indices.
-    """
     k = max(1, total_days)
     clusters: List[List[int]] = [[] for _ in range(k)]
     loads = [0.0] * k
@@ -577,7 +570,6 @@ def capacity_aware_partition(
             sum(attractions[i].longitude for i in clusters[day]) / len(clusters[day]),
         )
 
-    # Harder/longer POIs first reduces late capacity failures.
     remaining = sorted(
         (i for i in range(len(attractions)) if i not in assigned),
         key=lambda i: (
@@ -613,7 +605,7 @@ def capacity_aware_partition(
 
 
 # ============================================================
-# 5. ROUTE CONSTRUCTION + 2-OPT
+# 5. ROUTE CONSTRUCTION + 2-OPT (LOCK-AWARE, ENDPOINT-CONTINUOUS)
 # ============================================================
 
 def route_distance(
@@ -654,16 +646,121 @@ def nearest_neighbor_route(
     return route
 
 
+def enforce_fixed_positions(
+    route: List[int],
+    fixed_positions: Optional[Dict[int, int]] = None,
+) -> List[int]:
+    """
+    Enforce exact route positions for locked activities.
+    Locked positions are clamped to valid route bounds. If multiple
+    locked activities request the same position, they are placed
+    deterministically by (position, attraction index).
+    """
+    if not route or not fixed_positions:
+        return route[:]
+
+    route_set = set(route)
+
+    active_fixed = {
+        idx: int(position)
+        for idx, position in fixed_positions.items()
+        if idx in route_set
+    }
+
+    if not active_fixed:
+        return route[:]
+
+    locked_set = set(active_fixed.keys())
+    free_items = [idx for idx in route if idx not in locked_set]
+    final_length = len(route)
+
+    normalized_fixed = sorted(
+        (
+            (idx, max(0, min(position, final_length - 1)))
+            for idx, position in active_fixed.items()
+        ),
+        key=lambda item: (item[1], item[0]),
+    )
+
+    result: List[Optional[int]] = [None] * final_length
+
+    for idx, desired_position in normalized_fixed:
+        position = desired_position
+
+        while position < final_length and result[position] is not None:
+            position += 1
+
+        if position >= final_length:
+            position = desired_position
+            while position >= 0 and result[position] is not None:
+                position -= 1
+
+        if position >= 0:
+            result[position] = idx
+
+    free_cursor = 0
+    for position in range(final_length):
+        if result[position] is None:
+            result[position] = free_items[free_cursor]
+            free_cursor += 1
+
+    return [int(idx) for idx in result if idx is not None]
+
+
+def locks_on_correct_days(
+    routes: List[List[int]],
+    locked_day_for_index: Dict[int, int],
+) -> bool:
+    """
+    Defensive check: every locked pseudo-attraction should only ever
+    appear in the route for its own target day. Not blocking (a single
+    target day per replan makes this impossible to violate today), but
+    surfaced as a diagnostic in case future multi-day locking changes
+    that guarantee.
+    """
+    for day_idx, route in enumerate(routes):
+        for idx in route:
+            expected_day = locked_day_for_index.get(idx)
+            if expected_day is not None and expected_day != day_idx:
+                return False
+    return True
+
+
+def start_nodes_for(
+    day_routes: List[List[int]],
+    origin_node: int = 0,
+) -> List[int]:
+    """
+    Endpoint-continuity: day i (i>0) starts wherever day i-1 ended.
+    Falls back to the true trip origin for day 0, or if all prior
+    days are empty.
+    """
+    nodes = []
+    last_node = origin_node
+    for route in day_routes:
+        nodes.append(last_node)
+        if route:
+            last_node = route[-1] + 1
+    return nodes
+
+
 def two_opt(
     route: List[int],
     distance_matrix: List[List[float]],
     start_node: int = 0,
     max_passes: int = 30,
+    locked_indices: Optional[set] = None,
+    fixed_positions: Optional[Dict[int, int]] = None,
 ) -> List[int]:
     """
-    Local search for an open path. Reverses route segments whenever distance improves.
+    2-opt local search for an open path starting at start_node.
+    Locked activities cannot be reversed directly, and exact fixed
+    positions are restored before every candidate evaluation.
     """
-    best = route[:]
+    locked_indices = locked_indices or set()
+    fixed_positions = fixed_positions or {}
+
+    best = enforce_fixed_positions(route, fixed_positions)
     best_cost = route_distance(best, distance_matrix, start_node)
 
     for _ in range(max_passes):
@@ -671,7 +768,14 @@ def two_opt(
 
         for i in range(len(best) - 1):
             for j in range(i + 1, len(best)):
-                candidate = best[:i] + list(reversed(best[i:j + 1])) + best[j + 1:]
+                segment = best[i:j + 1]
+
+                if any(idx in locked_indices for idx in segment):
+                    continue
+
+                candidate = best[:i] + list(reversed(segment)) + best[j + 1:]
+                candidate = enforce_fixed_positions(candidate, fixed_positions)
+
                 cost = route_distance(candidate, distance_matrix, start_node)
 
                 if cost + EPS < best_cost:
@@ -682,7 +786,7 @@ def two_opt(
         if not improved:
             break
 
-    return best
+    return enforce_fixed_positions(best, fixed_positions)
 
 
 # ============================================================
@@ -698,7 +802,10 @@ def simulate_route(
     daily_limit: int,
     day_end_minute: Optional[int],
     start_node: int = 0,
+    locked_indices: Optional[set] = None,
 ) -> Dict[str, Any]:
+    locked_indices = locked_indices or set()
+
     current_time = float(day_start_minute)
     current_node = start_node
 
@@ -733,7 +840,7 @@ def simulate_route(
             violation += departure - day_end_minute
 
         timeline.append({
-            **attraction_to_dict(attraction),
+            **attraction_to_dict(attraction, locked=idx in locked_indices),
             "distanceFromPreviousKm": round(leg_distance, 2),
             "travelTimeFromPreviousMinutes": round(leg_travel, 2),
             "arrivalTime": minutes_to_hhmm(arrival),
@@ -770,10 +877,6 @@ def backtracking_penalty(
     route: List[int],
     attractions: List[Attraction],
 ) -> float:
-    """
-    Penalizes sharp reversals using successive displacement vectors.
-    0 means no detected reversal; larger means more zig-zag/backtracking.
-    """
     if len(route) < 3:
         return 0.0
 
@@ -796,7 +899,6 @@ def backtracking_penalty(
             -1.0, 1.0,
         )
 
-        # Negative cosine indicates reversal.
         if cosine < 0:
             penalty += -cosine
 
@@ -812,7 +914,14 @@ def evaluate_solution(
     daily_limit: int,
     day_end_minute: Optional[int],
     budget: float,
+    day_start_nodes: Optional[List[int]] = None,
+    travel_weight: float = W_TRAVEL,
+    preferred_categories: Optional[List[str]] = None,
+    locked_indices: Optional[set] = None,
 ) -> Dict[str, Any]:
+    locked_indices = locked_indices or set()
+    day_start_nodes = day_start_nodes or start_nodes_for(day_routes)
+
     total_distance = 0.0
     total_travel = 0.0
     total_overload = 0.0
@@ -824,7 +933,7 @@ def evaluate_solution(
 
     simulations = []
 
-    for route in day_routes:
+    for route, start_node in zip(day_routes, day_start_nodes):
         sim = simulate_route(
             route,
             attractions,
@@ -833,6 +942,8 @@ def evaluate_solution(
             day_start_minute,
             daily_limit,
             day_end_minute,
+            start_node=start_node,
+            locked_indices=locked_indices,
         )
         simulations.append(sim)
 
@@ -842,17 +953,34 @@ def evaluate_solution(
         total_window_violation += sim["timeWindowViolationMinutes"]
         total_backtracking += backtracking_penalty(route, attractions)
 
-    budget_violation = max(0.0, total_cost - budget)
+    # Raw currency overage, for display/reporting.
+    budget_violation_amount = max(0.0, total_cost - budget)
+
+    # Percent-of-budget overage, for the objective — keeps this term
+    # on a comparable scale to the other (dimensionless) penalties instead
+    # of swamping everything else whenever attraction costs are in the
+    # thousands (see normalized_budget_violation docstring).
+    budget_violation = normalized_budget_violation(total_cost, budget)
+
     uncovered = max(0, len(attractions) - len(covered))
 
+    preferred_bonus = 0.0
+    if preferred_categories:
+        matched = sum(
+            1 for idx in covered
+            if attraction_matches_categories(attractions[idx], preferred_categories)
+        )
+        preferred_bonus = W_PREFERRED * matched
+
     objective = (
-        W_TRAVEL * total_travel
+        travel_weight * total_travel
         + W_DISTANCE * total_distance
         + W_BUDGET * budget_violation
         + W_OVERLOAD * total_overload
         + W_TIME_WINDOW * total_window_violation
         + W_BACKTRACK * total_backtracking
         + W_UNCOVERED * uncovered
+        - preferred_bonus
     )
 
     return {
@@ -863,15 +991,17 @@ def evaluate_solution(
         "totalTimeWindowViolationMinutes": total_window_violation,
         "totalBacktrackingPenalty": total_backtracking,
         "totalCost": total_cost,
-        "budgetViolation": budget_violation,
+        "budgetViolation": budget_violation_amount,
+        "normalizedBudgetViolation": budget_violation,
         "coveredCount": len(covered),
         "uncoveredCount": uncovered,
+        "preferredBonus": preferred_bonus,
         "simulations": simulations,
     }
 
 
 # ============================================================
-# 8. CROSS-DAY LOCAL SEARCH
+# 8. CROSS-DAY LOCAL SEARCH (LOCK-AWARE, ENDPOINT-CONTINUOUS)
 # ============================================================
 
 def optimize_cross_day(
@@ -884,19 +1014,63 @@ def optimize_cross_day(
     day_end_minute: Optional[int],
     budget: float,
     max_passes: int = 8,
+    travel_weight: float = W_TRAVEL,
+    preferred_categories: Optional[List[str]] = None,
+    locked_indices: Optional[set] = None,
+    fixed_positions: Optional[Dict[int, int]] = None,
 ) -> Tuple[List[List[int]], Dict[str, Any]]:
     """
     Variable-neighborhood local search:
     - relocate one POI between days
     - swap one POI across days
+    - drop one POI entirely (repairs budget infeasibility, since
+      relocate/swap alone can't change total selected cost)
 
-    Every accepted move must improve the global objective.
+    Locked/fixed-position activities are never relocated, swapped, or
+    dropped. Start nodes are recomputed after every accepted move so
+    endpoint continuity between days is preserved.
     """
-    best_routes = [r[:] for r in day_routes]
-    best_eval = evaluate_solution(
-        best_routes, attractions, distance_matrix, time_matrix,
-        day_start_minute, daily_limit, day_end_minute, budget,
-    )
+    locked_indices = locked_indices or set()
+    fixed_positions = fixed_positions or {}
+
+    def is_locked(idx: int) -> bool:
+        return idx in locked_indices or idx in fixed_positions
+
+    def reoptimize_day(route: List[int], start_node: int) -> List[int]:
+        route = enforce_fixed_positions(route, fixed_positions)
+        return two_opt(
+            route,
+            distance_matrix,
+            start_node=start_node,
+            locked_indices=locked_indices,
+            fixed_positions=fixed_positions,
+        )
+
+    def eval_routes(routes: List[List[int]]) -> Dict[str, Any]:
+        normalized_routes = [
+            enforce_fixed_positions(route, fixed_positions)
+            for route in routes
+        ]
+        day_start_nodes = start_nodes_for(normalized_routes)
+        return evaluate_solution(
+            normalized_routes,
+            attractions,
+            distance_matrix,
+            time_matrix,
+            day_start_minute,
+            daily_limit,
+            day_end_minute,
+            budget,
+            day_start_nodes=day_start_nodes,
+            travel_weight=travel_weight,
+            preferred_categories=preferred_categories,
+            locked_indices=locked_indices,
+        )
+
+    best_routes = [
+        enforce_fixed_positions(r[:], fixed_positions) for r in day_routes
+    ]
+    best_eval = eval_routes(best_routes)
 
     for _ in range(max_passes):
         improved = False
@@ -909,27 +1083,29 @@ def optimize_cross_day(
 
                 for pos in range(len(best_routes[src])):
                     moved = best_routes[src][pos]
+                    if is_locked(moved):
+                        continue
 
                     for insert_at in range(len(best_routes[dst]) + 1):
                         candidate = [r[:] for r in best_routes]
                         candidate[src].pop(pos)
                         candidate[dst].insert(insert_at, moved)
 
-                        # Re-optimize each affected day's order.
-                        candidate[src] = two_opt(
-                            candidate[src], distance_matrix
+                        cand_start_nodes = start_nodes_for(candidate)
+                        candidate[src] = reoptimize_day(
+                            candidate[src], cand_start_nodes[src]
                         )
-                        candidate[dst] = two_opt(
-                            candidate[dst], distance_matrix
+                        candidate[dst] = reoptimize_day(
+                            candidate[dst], cand_start_nodes[dst]
                         )
 
-                        ev = evaluate_solution(
-                            candidate, attractions, distance_matrix, time_matrix,
-                            day_start_minute, daily_limit, day_end_minute, budget,
-                        )
+                        ev = eval_routes(candidate)
 
                         if ev["objective"] + EPS < best_eval["objective"]:
-                            best_routes = candidate
+                            best_routes = [
+                                enforce_fixed_positions(r, fixed_positions)
+                                for r in candidate
+                            ]
                             best_eval = ev
                             improved = True
                             break
@@ -947,28 +1123,69 @@ def optimize_cross_day(
         for d1 in range(len(best_routes)):
             for d2 in range(d1 + 1, len(best_routes)):
                 for i in range(len(best_routes[d1])):
+                    if is_locked(best_routes[d1][i]):
+                        continue
                     for j in range(len(best_routes[d2])):
+                        if is_locked(best_routes[d2][j]):
+                            continue
+
                         candidate = [r[:] for r in best_routes]
                         candidate[d1][i], candidate[d2][j] = (
                             candidate[d2][j], candidate[d1][i]
                         )
 
-                        candidate[d1] = two_opt(candidate[d1], distance_matrix)
-                        candidate[d2] = two_opt(candidate[d2], distance_matrix)
-
-                        ev = evaluate_solution(
-                            candidate, attractions, distance_matrix, time_matrix,
-                            day_start_minute, daily_limit, day_end_minute, budget,
+                        cand_start_nodes = start_nodes_for(candidate)
+                        candidate[d1] = reoptimize_day(
+                            candidate[d1], cand_start_nodes[d1]
+                        )
+                        candidate[d2] = reoptimize_day(
+                            candidate[d2], cand_start_nodes[d2]
                         )
 
+                        ev = eval_routes(candidate)
+
                         if ev["objective"] + EPS < best_eval["objective"]:
-                            best_routes = candidate
+                            best_routes = [
+                                enforce_fixed_positions(r, fixed_positions)
+                                for r in candidate
+                            ]
                             best_eval = ev
                             improved = True
                             break
                     if improved:
                         break
                 if improved:
+                    break
+            if improved:
+                break
+
+        if improved:
+            continue
+
+        # ---------- Drop ----------
+        for day in range(len(best_routes)):
+            for pos in range(len(best_routes[day])):
+                dropped = best_routes[day][pos]
+                if is_locked(dropped):
+                    continue
+
+                candidate = [r[:] for r in best_routes]
+                candidate[day].pop(pos)
+
+                cand_start_nodes = start_nodes_for(candidate)
+                candidate[day] = reoptimize_day(
+                    candidate[day], cand_start_nodes[day]
+                )
+
+                ev = eval_routes(candidate)
+
+                if ev["objective"] + EPS < best_eval["objective"]:
+                    best_routes = [
+                        enforce_fixed_positions(r, fixed_positions)
+                        for r in candidate
+                    ]
+                    best_eval = ev
+                    improved = True
                     break
             if improved:
                 break
@@ -980,28 +1197,7 @@ def optimize_cross_day(
 
 
 # ============================================================
-# 9. LOCKED ACTIVITY SUPPORT
-# ============================================================
-
-def locked_prefix_for_day(
-    day_number: int,
-    constraints: Optional[ReplanConstraints],
-) -> List[Dict[str, Any]]:
-    if (
-        not constraints
-        or constraints.target_day != day_number
-        or not constraints.locked_activities
-    ):
-        return []
-
-    return [
-        locked_activity_to_dict(activity)
-        for activity in constraints.locked_activities
-    ]
-
-
-# ============================================================
-# 10. ENDPOINTS
+# 9. ENDPOINTS
 # ============================================================
 
 @app.get("/")
@@ -1022,6 +1218,10 @@ async def generate_plan(payload: EngineRequest):
     effective_budget = get_effective_budget(
         payload.preferences.max_budget, constraints
     )
+    effective_travel_weight = get_effective_travel_weight(constraints)
+    preferred_categories = (
+        constraints.preferred_categories if constraints else None
+    )
 
     day_start_minute = parse_hhmm(payload.day_start_time)
     if day_start_minute is None:
@@ -1036,7 +1236,8 @@ async def generate_plan(payload: EngineRequest):
     )
 
     # --------------------------------------------------------
-    # A. FEASIBILITY FILTERING
+    # A. FEASIBILITY FILTERING (no early return yet — locked-only
+    #    replans must survive an empty feasible list)
     # --------------------------------------------------------
     feasible = [
         a for a in payload.attractions
@@ -1059,7 +1260,44 @@ async def generate_plan(payload: EngineRequest):
         else None
     )
 
-    if not feasible:
+    candidate_attraction_count = len(feasible)
+
+    # --------------------------------------------------------
+    # B. TARGET-DAY RESOLUTION
+    #    Handles total_days=1 single-day replans, where target_day
+    #    refers to a day number in a larger existing trip rather than
+    #    an index into a total_days-sized array here.
+    # --------------------------------------------------------
+    is_single_day_replan = (
+        constraints
+        and constraints.target_day is not None
+        and total_days == 1
+    )
+
+    target_idx: Optional[int] = None
+    if constraints and constraints.target_day is not None:
+        if is_single_day_replan:
+            target_idx = 0
+        elif 1 <= constraints.target_day <= total_days:
+            target_idx = constraints.target_day - 1
+
+    def day_number_for_index(idx: int) -> int:
+        if is_single_day_replan:
+            return constraints.target_day
+        return idx + 1
+
+    has_locked_activities = bool(
+        constraints
+        and constraints.locked_activities
+        and target_idx is not None
+    )
+
+    # --------------------------------------------------------
+    # C. EMPTY-INPUT EARLY RETURN
+    #    Only short-circuits when there are truly no attractions to
+    #    route AND no locked activities to place.
+    # --------------------------------------------------------
+    if not feasible and not has_locked_activities:
         return {
             "tripSummary": {
                 "totalDays": total_days,
@@ -1073,22 +1311,49 @@ async def generate_plan(payload: EngineRequest):
                 "objective": 0,
             },
             "days": [
-                {"dayNumber": day, "route": []}
-                for day in range(1, total_days + 1)
+                {"dayNumber": day_number_for_index(idx), "route": []}
+                for idx in range(total_days)
             ],
         }
 
     # --------------------------------------------------------
-    # B. MATRIX CONSTRUCTION
+    # D. LOCKED ACTIVITIES -> PSEUDO-ATTRACTIONS
+    # --------------------------------------------------------
+    locked_pseudo_attractions: List[Attraction] = []
+    fixed_position_for_index: Dict[int, int] = {}
+    locked_day_for_index: Dict[int, int] = {}
+    locked_indices: set = set()
+
+    if has_locked_activities:
+        for offset, activity in enumerate(constraints.locked_activities):
+            pseudo_index = candidate_attraction_count + offset
+            locked_pseudo_attractions.append(
+                locked_activity_to_pseudo_attraction(
+                    activity,
+                    payload.start_latitude,
+                    payload.start_longitude,
+                )
+            )
+            locked_indices.add(pseudo_index)
+            desired_position = (
+                activity.position if activity.position is not None else offset
+            )
+            fixed_position_for_index[pseudo_index] = desired_position
+            locked_day_for_index[pseudo_index] = target_idx
+
+    all_attractions: List[Attraction] = feasible + locked_pseudo_attractions
+
+    # --------------------------------------------------------
+    # E. MATRIX CONSTRUCTION (built over ALL attractions, incl. locked)
     # --------------------------------------------------------
     distance_matrix, time_matrix, matrix_diagnostics = await build_travel_matrix(
-        feasible,
+        all_attractions,
         payload.start_latitude,
         payload.start_longitude,
     )
 
     # --------------------------------------------------------
-    # C. CAPACITY-AWARE DAY PARTITION
+    # F. CAPACITY-AWARE DAY PARTITION (real attractions only)
     # --------------------------------------------------------
     clusters = capacity_aware_partition(
         feasible,
@@ -1098,97 +1363,148 @@ async def generate_plan(payload: EngineRequest):
         payload.start_longitude,
     )
 
+    if target_idx is not None and locked_pseudo_attractions:
+        clusters[target_idx].extend(sorted(locked_indices))
+
     # --------------------------------------------------------
-    # D. ORIGIN-AWARE INITIAL ROUTES + 2-OPT
+    # G. ORIGIN-AWARE, ENDPOINT-CONTINUOUS INITIAL ROUTES + 2-OPT
     # --------------------------------------------------------
     initial_routes: List[List[int]] = []
+    running_start_node = 0
 
     for cluster in clusters:
         seed_route = nearest_neighbor_route(
             cluster,
             time_matrix,
-            start_node=0,
+            start_node=running_start_node,
+        )
+        seed_route = enforce_fixed_positions(
+            seed_route, fixed_position_for_index
         )
         improved_route = two_opt(
             seed_route,
             distance_matrix,
-            start_node=0,
+            start_node=running_start_node,
+            locked_indices=locked_indices,
+            fixed_positions=fixed_position_for_index,
         )
         initial_routes.append(improved_route)
 
+        if improved_route:
+            running_start_node = improved_route[-1] + 1
+
+    baseline_start_nodes = start_nodes_for(initial_routes)
     baseline_eval = evaluate_solution(
         initial_routes,
-        feasible,
+        all_attractions,
         distance_matrix,
         time_matrix,
         day_start_minute,
         effective_daily_limit,
         day_end_minute,
         effective_budget,
+        day_start_nodes=baseline_start_nodes,
+        travel_weight=effective_travel_weight,
+        preferred_categories=preferred_categories,
+        locked_indices=locked_indices,
     )
 
     # --------------------------------------------------------
-    # E. CROSS-DAY RELOCATE/SWAP LOCAL SEARCH
+    # H. CROSS-DAY RELOCATE/SWAP/DROP LOCAL SEARCH
     # --------------------------------------------------------
     optimized_routes, optimized_eval = optimize_cross_day(
         initial_routes,
-        feasible,
+        all_attractions,
         distance_matrix,
         time_matrix,
         day_start_minute,
         effective_daily_limit,
         day_end_minute,
         effective_budget,
+        travel_weight=effective_travel_weight,
+        preferred_categories=preferred_categories,
+        locked_indices=locked_indices,
+        fixed_positions=fixed_position_for_index,
     )
 
     # --------------------------------------------------------
-    # F. OPTIONAL TARGET-DAY MAX-ACTIVITY CONSTRAINT
+    # I. OPTIONAL TARGET-DAY MAX-ACTIVITY CONSTRAINT
+    #    Never drops a locked activity — only trims free items.
+    #    Surfaces whether the requested cap was actually satisfiable.
     # --------------------------------------------------------
+    max_activities_satisfied: Optional[bool] = None
+
     if (
         constraints
-        and constraints.target_day is not None
         and constraints.max_activities is not None
-        and 1 <= constraints.target_day <= len(optimized_routes)
+        and target_idx is not None
+        and 0 <= target_idx < len(optimized_routes)
     ):
-        target_idx = constraints.target_day - 1
-        optimized_routes[target_idx] = optimized_routes[target_idx][
-            :max(0, constraints.max_activities)
-        ]
+        route = optimized_routes[target_idx]
+        locked_count = sum(1 for idx in route if idx in locked_indices)
+        max_activities = max(0, constraints.max_activities)
 
+        max_activities_satisfied = locked_count <= max_activities
+        max_free = max(0, max_activities - locked_count)
+
+        kept: List[int] = []
+        free_kept = 0
+        for idx in route:
+            if idx in locked_indices:
+                kept.append(idx)
+            elif free_kept < max_free:
+                kept.append(idx)
+                free_kept += 1
+
+        optimized_routes[target_idx] = enforce_fixed_positions(
+            kept, fixed_position_for_index
+        )
+
+        trimmed_start_nodes = start_nodes_for(optimized_routes)
         optimized_eval = evaluate_solution(
             optimized_routes,
-            feasible,
+            all_attractions,
             distance_matrix,
             time_matrix,
             day_start_minute,
             effective_daily_limit,
             day_end_minute,
             effective_budget,
+            day_start_nodes=trimmed_start_nodes,
+            travel_weight=effective_travel_weight,
+            preferred_categories=preferred_categories,
+            locked_indices=locked_indices,
         )
 
     # --------------------------------------------------------
-    # G. FINAL STRUCTURED TIMELINE
+    # J. LOCK DAY-OWNERSHIP DIAGNOSTIC (defensive, non-blocking)
+    # --------------------------------------------------------
+    locks_valid = locks_on_correct_days(optimized_routes, locked_day_for_index)
+
+    # --------------------------------------------------------
+    # K. FINAL STRUCTURED TIMELINE
     # --------------------------------------------------------
     itinerary = []
+    final_start_nodes = start_nodes_for(optimized_routes)
 
     for day_index, route in enumerate(optimized_routes):
-        day_number = day_index + 1
+        day_number = day_number_for_index(day_index)
 
         sim = simulate_route(
             route,
-            feasible,
+            all_attractions,
             distance_matrix,
             time_matrix,
             day_start_minute,
             effective_daily_limit,
             day_end_minute,
+            start_node=final_start_nodes[day_index],
+            locked_indices=locked_indices,
         )
-
-        locked_prefix = locked_prefix_for_day(day_number, constraints)
 
         itinerary.append({
             "dayNumber": day_number,
-            "route": locked_prefix + sim["timeline"],
+            "route": sim["timeline"],
             "metrics": {
                 "distanceKm": round(sim["totalDistanceKm"], 2),
                 "travelMinutes": round(sim["totalTravelMinutes"], 2),
@@ -1199,6 +1515,20 @@ async def generate_plan(payload: EngineRequest):
                 ),
             },
         })
+
+    # --------------------------------------------------------
+    # L. ATTRACTION-COUNT SEMANTICS (real attractions only)
+    # --------------------------------------------------------
+    covered_candidate_indices = {
+        idx
+        for route in optimized_routes
+        for idx in route
+        if idx < candidate_attraction_count
+    }
+    covered_candidate_count = len(covered_candidate_indices)
+    uncovered_candidate_count = max(
+        0, candidate_attraction_count - covered_candidate_count
+    )
 
     baseline_objective = baseline_eval["objective"]
     optimized_objective = optimized_eval["objective"]
@@ -1212,13 +1542,17 @@ async def generate_plan(payload: EngineRequest):
     return {
         "tripSummary": {
             "totalDays": total_days,
-            "attractionsCovered": optimized_eval["coveredCount"],
+            "attractionsCovered": covered_candidate_count,
+            "uncoveredCount": uncovered_candidate_count,
+            "lockedActivityCount": len(locked_indices),
+            "maxActivitiesConstraintSatisfied": max_activities_satisfied,
             "totalEstimatedCost": round(optimized_eval["totalCost"], 2),
             "tripType": trip_type,
             "replanned": constraints is not None,
             "targetDay": constraints.target_day if constraints else None,
             "effectiveBudget": round(effective_budget, 2),
             "effectiveDailyTimeLimit": effective_daily_limit,
+            "effectiveTravelWeight": effective_travel_weight,
             "originAware": True,
         },
         "optimization": {
@@ -1230,7 +1564,10 @@ async def generate_plan(payload: EngineRequest):
                 "+nearest-neighbor"
                 "+2-opt"
                 "+time-window-simulation"
-                "+cross-day-relocate-swap"
+                "+cross-day-relocate-swap-drop"
+                "+locked-activity-fixed-positions"
+                "+endpoint-continuity"
+                "+normalized-budget-objective"
             ),
             "baselineObjective": round(baseline_objective, 3),
             "optimizedObjective": round(optimized_objective, 3),
@@ -1238,6 +1575,9 @@ async def generate_plan(payload: EngineRequest):
             "totalDistanceKm": round(optimized_eval["totalDistanceKm"], 2),
             "totalTravelMinutes": round(optimized_eval["totalTravelMinutes"], 2),
             "budgetViolation": round(optimized_eval["budgetViolation"], 2),
+            "normalizedBudgetViolation": round(
+                optimized_eval["normalizedBudgetViolation"], 2
+            ),
             "overloadMinutes": round(optimized_eval["totalOverloadMinutes"], 2),
             "timeWindowViolationMinutes": round(
                 optimized_eval["totalTimeWindowViolationMinutes"], 2
@@ -1245,15 +1585,20 @@ async def generate_plan(payload: EngineRequest):
             "backtrackingPenalty": round(
                 optimized_eval["totalBacktrackingPenalty"], 3
             ),
-            "uncoveredCount": optimized_eval["uncoveredCount"],
+            "preferredCategoryBonus": round(
+                optimized_eval["preferredBonus"], 3
+            ),
+            "uncoveredCount": uncovered_candidate_count,
+            "locksOnCorrectDays": locks_valid,
             "objectiveWeights": {
-                "travel": W_TRAVEL,
+                "travel": effective_travel_weight,
                 "distance": W_DISTANCE,
                 "budgetViolation": W_BUDGET,
                 "dailyOverload": W_OVERLOAD,
                 "timeWindowViolation": W_TIME_WINDOW,
                 "backtracking": W_BACKTRACK,
                 "uncovered": W_UNCOVERED,
+                "preferred": W_PREFERRED,
             },
         },
         "days": itinerary,
