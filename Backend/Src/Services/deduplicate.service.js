@@ -49,7 +49,7 @@ function buildKey(place) {
     );
 
   const name =
-    (place.name || "")
+    String(place.name || "")
       .toLowerCase()
       .trim();
 

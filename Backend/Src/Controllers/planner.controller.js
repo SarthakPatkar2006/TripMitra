@@ -4,7 +4,6 @@ import Itinerary from "../Models/Itinerary.js";
 import Activity from "../Models/Activity.js";
 import mongoose from "mongoose";
 import { resolveDestination } from "../Services/geocode.service.js";
-import { fetchCandidatePlaces } from "../Services/retrieval.service.js";
 import { deduplicatePlaces } from "../Services/deduplicate.service.js";
 import { rankPlaces, getMostSpecificCategory } from "../Services/ranking.service.js";
 import axios from "axios"; // used for the Python optimizer call
@@ -17,6 +16,10 @@ import {extractAIReplanIntent} from "../Services/aiReplanIntent.service.js";
 import {
   extractAICopilotIntent,
 } from "../Services/aiReplanIntent.service.js";
+
+import {
+  fetchHybridCandidatePlaces,
+} from "../Services/placeRetrievalOrchestrator.service.js";
 
 import {
   fetchNearbyPlaces,
@@ -342,25 +345,51 @@ const getSearchRadius = (totalDays) => {
   return 45000;
 };
 
+// const userCanAccessTrip = async (trip, userId) => {
+//   if (!userId) {
+//     return false;
+//   }
+
+//   if (trip.owner.toString() === userId.toString()) {
+//     return true;
+//   }
+
+//   const membership = await TripMember.findOne({
+//     tripId: trip._id,
+//     userId,
+//     status: "accepted"
+//   });
+
+//   return Boolean(membership);
+// };
+
+// Point 5: attractions-per-day scales with pool size instead of a hardcoded 3
 const userCanAccessTrip = async (trip, userId) => {
-  if (!userId) {
+  if (!userId || !trip) {
     return false;
   }
 
-  if (trip.owner.toString() === userId.toString()) {
+  const normalizedUserId =
+    userId.toString();
+
+  // Owner access
+  if (
+    trip.owner &&
+    trip.owner.toString() === normalizedUserId
+  ) {
     return true;
   }
 
-  const membership = await TripMember.findOne({
-    tripId: trip._id,
-    userId,
-    status: "accepted"
-  });
+  // Accepted members are represented by
+  // existence of a TripMember document.
+  const membership =
+    await TripMember.exists({
+      tripId: trip._id,
+      userId,
+    });
 
   return Boolean(membership);
 };
-
-// Point 5: attractions-per-day scales with pool size instead of a hardcoded 3
 const buildFallbackItinerary = (attractions, totalDays) => {
   const days = [];
   let cursor = 0;
@@ -537,12 +566,51 @@ export const createAITrip = async (req, res) => {
 
     const searchRadius = getSearchRadius(totalDays);
 
-    const places = await fetchCandidatePlaces({
-      latitude: cityLat,
-      longitude: cityLon,
-      tripType: trip.tripType,
-      radius: searchRadius
-    });
+  const retrievalResult =
+  await fetchHybridCandidatePlaces({
+    latitude: cityLat,
+    longitude: cityLon,
+    tripType: trip.tripType,
+    radius: searchRadius,
+  });
+
+
+    if (
+      !retrievalResult.success ||
+      !Array.isArray(
+        retrievalResult.places
+      ) ||
+      retrievalResult.places.length === 0
+    ) {
+      return res.status(400).json({
+        success: false,
+        message:
+          "No valid places were found for itinerary generation.",
+      });
+    }
+
+
+    const places =
+      retrievalResult.places;
+
+
+    console.log(
+      "AI trip retrieval:",
+      {
+        strategy:
+          retrievalResult.strategy,
+
+        providersUsed:
+          retrievalResult.providersUsed,
+
+        cacheHit:
+          retrievalResult.cache?.hit ??
+          false,
+
+        placeCount:
+          places.length,
+      }
+    );
 
     const uniquePlaces = deduplicatePlaces(places);
     const filteredPlaces = filterPlaces(
@@ -854,13 +922,66 @@ export const getRecommendations = async (req, res) => {
     const searchRadius =
       getSearchRadius(totalDays);
 
-    const places =
-      await fetchCandidatePlaces({
-        latitude: cityLat,
-        longitude: cityLon,
-        tripType: trip.tripType,
-        radius: searchRadius,
+    const retrievalResult =
+  await fetchHybridCandidatePlaces({
+    latitude: cityLat,
+    longitude: cityLon,
+    tripType: trip.tripType,
+    radius: searchRadius,
+  });
+
+
+    if (
+      !retrievalResult.success ||
+      !Array.isArray(
+        retrievalResult.places
+      ) ||
+      retrievalResult.places.length === 0
+    ) {
+      return res.status(200).json({
+        success: true,
+
+        page: 1,
+        limit:
+          Number(
+            req.query.limit || 20
+          ),
+
+        total: 0,
+        totalPages: 0,
+        hasNext: false,
+        hasPrevious: false,
+
+        trip: {
+          id: trip._id,
+          destination:
+            trip.destination,
+          tripType:
+            trip.tripType,
+          budget:
+            trip.budget,
+          totalDays,
+        },
+
+        recommendations: [],
+
+        retrieval: {
+          strategy:
+            retrievalResult.strategy,
+
+          providersUsed:
+            retrievalResult.providersUsed,
+
+          cacheHit:
+            retrievalResult.cache?.hit ??
+            false,
+        },
       });
+    }
+
+
+    const places =
+      retrievalResult.places;
 
     const uniquePlaces =
       deduplicatePlaces(places);
@@ -960,6 +1081,21 @@ export const getRecommendations = async (req, res) => {
       },
 
       recommendations,
+
+      retrieval: {
+        strategy:
+          retrievalResult.strategy,
+
+        providersUsed:
+          retrievalResult.providersUsed,
+
+        fallbackUsed:
+          retrievalResult.fallbackUsed,
+
+        cacheHit:
+          retrievalResult.cache?.hit ??
+          false,
+      },
     });
   } catch (error) {
     console.error(
@@ -1298,13 +1434,52 @@ export const replanTripDay = async (req, res) => {
     const searchRadius =
       getSearchRadius(totalDays);
 
-    const places =
-      await fetchCandidatePlaces({
-        latitude: cityLat,
-        longitude: cityLon,
-        tripType: trip.tripType,
-        radius: searchRadius,
+    const retrievalResult =
+  await fetchHybridCandidatePlaces({
+    latitude: cityLat,
+    longitude: cityLon,
+    tripType: trip.tripType,
+    radius: searchRadius,
+  });
+
+
+
+    if (
+      !retrievalResult.success ||
+      !Array.isArray(
+        retrievalResult.places
+      ) ||
+      retrievalResult.places.length === 0
+    ) {
+      return res.status(400).json({
+        success: false,
+        message:
+          "No valid candidate places are available for replanning.",
       });
+    }
+
+
+    const places =
+      retrievalResult.places;
+
+
+    console.log(
+      "Replan retrieval:",
+      {
+        strategy:
+          retrievalResult.strategy,
+
+        providersUsed:
+          retrievalResult.providersUsed,
+
+        cacheHit:
+          retrievalResult.cache?.hit ??
+          false,
+
+        placeCount:
+          places.length,
+      }
+    );
 
     const uniquePlaces =
       deduplicatePlaces(places);
@@ -2030,17 +2205,70 @@ export const handleCopilotMessage = async (
     // a discovery request (DISCOVER_NEARBY), or it was a COMBINED
     // request and we run the discovery half now while flagging the
     // replan half for the client to forward separately.
-    const isCombined = intent.intent === "COMBINED";
-    const discoveryIntent = isCombined ? intent.discovery : intent;
+   const isCombined =
+  intent.intent === "COMBINED";
 
-    if (!discoveryIntent) {
-      return res.status(502).json({
-        success: false,
-        message:
-          "AI copilot returned an unrecognized intent.",
-      });
-    }
 
+// Support both AI response shapes:
+//
+// 1. Flat COMBINED:
+// {
+//   intent: "COMBINED",
+//   placeType: "restaurant",
+//   anchorMode: "last_activity",
+//   radiusKm: 3
+// }
+//
+// 2. Nested COMBINED:
+// {
+//   intent: "COMBINED",
+//   discovery: {
+//     placeType: "restaurant",
+//     anchorMode: "last_activity",
+//     radiusKm: 3
+//   }
+// }
+const discoveryIntent =
+  isCombined
+    ? (
+        intent.discovery &&
+        typeof intent.discovery === "object"
+          ? {
+              ...intent,
+              ...intent.discovery,
+            }
+          : intent
+      )
+    : intent;
+
+
+// Validate actual discovery fields,
+// not merely object existence.
+if (
+  !discoveryIntent ||
+  typeof discoveryIntent.placeType !== "string" ||
+  !discoveryIntent.placeType.trim()
+) {
+  return res.status(422).json({
+    success: false,
+    message:
+      "Copilot understood the combined request but could not determine the nearby place type.",
+    interpretedIntent:
+      intent,
+  });
+}
+const safeRadiusKm =
+  Number.isFinite(
+    Number(discoveryIntent.radiusKm)
+  )
+    ? Math.max(
+        0.5,
+        Math.min(
+          Number(discoveryIntent.radiusKm),
+          20
+        )
+      )
+    : 3;
     /*
      * Resolve discovery anchor.
      */
@@ -2161,10 +2389,9 @@ export const handleCopilotMessage = async (
           discoveryIntent.placeType,
 
         radius:
-          Math.round(
-            discoveryIntent.radiusKm *
-            1000
-          ),
+  Math.round(
+    safeRadiusKm * 1000
+  ),
 
         limit: 12,
       });

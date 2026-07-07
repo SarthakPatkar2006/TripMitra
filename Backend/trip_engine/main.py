@@ -1,12 +1,47 @@
 from fastapi import FastAPI
 from pydantic import BaseModel, Field
-from typing import List, Optional
+from typing import List, Optional, Dict, Tuple, Any
 from collections import defaultdict
+from datetime import datetime
 import math
+import os
+import json
+import hashlib
+import asyncio
 
-app = FastAPI()
+try:
+    import httpx
+except ImportError:
+    httpx = None
+
+try:
+    import redis.asyncio as redis_async
+except ImportError:
+    redis_async = None
+
+app = FastAPI(title="TripMitra Constraint-Aware Trip Engine")
 
 AVG_SPEED_KMH = 25.0
+EARTH_RADIUS_KM = 6371.0
+EPS = 1e-9
+
+# Road-matrix infrastructure.
+# Uses OSRM Table API when ROAD_MATRIX_ENABLED=true and httpx is installed.
+# Redis caches each directed edge. Any provider/cache failure falls back safely.
+ROAD_MATRIX_ENABLED = os.getenv("ROAD_MATRIX_ENABLED", "true").lower() == "true"
+ROAD_MATRIX_BASE_URL = os.getenv("ROAD_MATRIX_BASE_URL", "https://router.project-osrm.org")
+REDIS_URL = os.getenv("REDIS_URL", "")
+MATRIX_EDGE_TTL_SECONDS = int(os.getenv("MATRIX_EDGE_TTL_SECONDS", "604800"))
+ROAD_MATRIX_TIMEOUT_SECONDS = float(os.getenv("ROAD_MATRIX_TIMEOUT_SECONDS", "20"))
+
+# Objective weights. Keep centralized so experiments are measurable.
+W_TRAVEL = 1.00
+W_DISTANCE = 0.25
+W_BUDGET = 4.00
+W_OVERLOAD = 5.00
+W_TIME_WINDOW = 8.00
+W_BACKTRACK = 0.35
+W_UNCOVERED = 3.00
 
 
 # ============================================================
@@ -15,7 +50,7 @@ AVG_SPEED_KMH = 25.0
 
 class UserPreferences(BaseModel):
     max_budget: float
-    interests: List[str]
+    interests: List[str] = Field(default_factory=list)
 
 
 class Attraction(BaseModel):
@@ -23,31 +58,27 @@ class Attraction(BaseModel):
     category: Optional[str] = None
     categories: List[str] = Field(default_factory=list)
 
-    average_cost: float
-    estimated_duration: int
-    rating: float
+    average_cost: float = 0.0
+    estimated_duration: int = 60
+    rating: float = 0.0
 
     has_wiki_link: bool = False
     popularity: float = 0.0
 
-    # Ranking score is computed by Node and trusted here
+    # Optional upstream relevance signal. It never overrides feasibility.
     score: float = 0.0
 
     formatted: Optional[str] = None
-
     latitude: float
     longitude: float
 
+    # Optional scheduling constraints. Existing Node payloads remain valid.
+    opening_time: Optional[str] = None   # "09:00"
+    closing_time: Optional[str] = None   # "18:30"
+
 
 class LockedActivity(BaseModel):
-    """
-    Existing itinerary activity that must survive replanning.
-
-    activity_id is optional because Python does not persist MongoDB data.
-    Node owns persistence and uses this ID after optimization.
-    """
     activity_id: Optional[str] = None
-
     name: str
 
     latitude: Optional[float] = None
@@ -58,57 +89,51 @@ class LockedActivity(BaseModel):
 
     category: Optional[str] = None
     categories: List[str] = Field(default_factory=list)
-
     formatted: Optional[str] = None
+
+    opening_time: Optional[str] = None
+    closing_time: Optional[str] = None
 
 
 class ReplanConstraints(BaseModel):
-    """
-    Optional constraints.
-
-    If absent, /generate-plan behaves like the original planner.
-    """
-
     target_day: Optional[int] = None
-
     budget_multiplier: float = 1.0
-
     minimize_travel: bool = False
-
     max_activities: Optional[int] = None
-
     pace: Optional[str] = None
 
     preferred_categories: List[str] = Field(default_factory=list)
-
     excluded_categories: List[str] = Field(default_factory=list)
-
     locked_activities: List[LockedActivity] = Field(default_factory=list)
 
 
 class EngineRequest(BaseModel):
     preferences: UserPreferences
-
     attractions: List[Attraction]
 
+    # Actual trip origin. For Nashik -> Pune, send Nashik coordinates.
     start_latitude: float
     start_longitude: float
 
     total_days: int
     daily_time_limit: int
 
-    # Backward-compatible:
-    # normal generation requests do not need to send this.
+    # Optional clock window. Backward compatible with existing payload.
+    day_start_time: str = "09:00"
+    day_end_time: Optional[str] = None
+
     constraints: Optional[ReplanConstraints] = None
 
 
 # ============================================================
-# 2. HELPERS
+# 2. BASIC HELPERS
 # ============================================================
 
-def calculate_distance(lat1, lon1, lat2, lon2):
-    R = 6371.0
+def clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(value, high))
 
+
+def calculate_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     lat1_rad = math.radians(lat1)
     lon1_rad = math.radians(lon1)
     lat2_rad = math.radians(lat2)
@@ -123,16 +148,70 @@ def calculate_distance(lat1, lon1, lat2, lon2):
         * math.cos(lat2_rad)
         * math.sin(dlon / 2) ** 2
     )
+    c = 2 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1 - a)))
+    return EARTH_RADIUS_KM * c
 
-    c = 2 * math.atan2(
-        math.sqrt(a),
-        math.sqrt(1 - a)
+
+def travel_minutes_from_km(distance_km: float) -> float:
+    return (distance_km / max(AVG_SPEED_KMH, EPS)) * 60.0
+
+
+def parse_hhmm(value: Optional[str]) -> Optional[int]:
+    if not value:
+        return None
+    try:
+        parsed = datetime.strptime(value.strip(), "%H:%M")
+        return parsed.hour * 60 + parsed.minute
+    except ValueError:
+        return None
+
+
+def minutes_to_hhmm(value: float) -> str:
+    value = max(0, int(round(value)))
+    return f"{(value // 60) % 24:02d}:{value % 60:02d}"
+
+
+def normalize_category(value: Optional[str]) -> str:
+    if not value:
+        return ""
+    return value.lower().strip().replace("_", " ")
+
+
+def attraction_matches_categories(attraction: Attraction, categories: List[str]) -> bool:
+    if not categories:
+        return False
+
+    targets = {normalize_category(c) for c in categories if normalize_category(c)}
+    candidates = {normalize_category(attraction.category)}
+    candidates.update(normalize_category(c) for c in attraction.categories)
+    candidates.discard("")
+
+    return any(
+        target == candidate or target in candidate or candidate in target
+        for target in targets
+        for candidate in candidates
     )
 
-    return R * c
+
+def get_effective_daily_limit(base_limit: int, constraints: Optional[ReplanConstraints]) -> int:
+    if not constraints or not constraints.pace:
+        return base_limit
+
+    pace = constraints.pace.lower().strip()
+    if pace == "relaxed":
+        return min(base_limit, 300)
+    if pace == "packed":
+        return max(base_limit, 600)
+    return base_limit
 
 
-def attraction_to_dict(attr: Attraction):
+def get_effective_budget(max_budget: float, constraints: Optional[ReplanConstraints]) -> float:
+    if not constraints:
+        return max_budget
+    return max_budget * clamp(constraints.budget_multiplier, 0.1, 2.0)
+
+
+def attraction_to_dict(attr: Attraction) -> Dict[str, Any]:
     return {
         "name": attr.name,
         "latitude": attr.latitude,
@@ -146,11 +225,13 @@ def attraction_to_dict(attr: Attraction):
         "formatted": attr.formatted,
         "popularity": attr.popularity,
         "has_wiki_link": attr.has_wiki_link,
-        "locked": False
+        "opening_time": attr.opening_time,
+        "closing_time": attr.closing_time,
+        "locked": False,
     }
 
 
-def locked_activity_to_dict(activity: LockedActivity):
+def locked_activity_to_dict(activity: LockedActivity) -> Dict[str, Any]:
     return {
         "activity_id": activity.activity_id,
         "name": activity.name,
@@ -165,227 +246,810 @@ def locked_activity_to_dict(activity: LockedActivity):
         "formatted": activity.formatted,
         "popularity": 0.0,
         "has_wiki_link": False,
-        "locked": True
+        "opening_time": activity.opening_time,
+        "closing_time": activity.closing_time,
+        "locked": True,
     }
 
 
-def normalize_category(value: Optional[str]):
-    if not value:
-        return ""
+# ============================================================
+# 3. TRAVEL MATRIX
+# ============================================================
 
-    return value.lower().strip().replace("_", " ")
-
-
-def attraction_matches_categories(
-    attraction: Attraction,
-    categories: List[str]
-):
-    if not categories:
-        return False
-
-    target_categories = {
-        normalize_category(category)
-        for category in categories
-    }
-
-    attraction_categories = {
-        normalize_category(attraction.category)
-    }
-
-    attraction_categories.update(
-        normalize_category(category)
-        for category in attraction.categories
-    )
-
-    attraction_categories.discard("")
-
-    for target in target_categories:
-        for candidate in attraction_categories:
-            if (
-                target == candidate
-                or target in candidate
-                or candidate in target
-            ):
-                return True
-
-    return False
+def _edge_cache_key(
+    lat1: float, lon1: float, lat2: float, lon2: float
+) -> str:
+    # Directed edge: A->B can differ from B->A on road networks.
+    raw = f"{lat1:.5f},{lon1:.5f}->{lat2:.5f},{lon2:.5f}"
+    digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()
+    return f"tripmitra:matrix:v1:driving:{digest}"
 
 
-def get_effective_daily_limit(
-    base_limit: int,
-    constraints: Optional[ReplanConstraints]
-):
-    if not constraints or not constraints.pace:
-        return base_limit
-
-    pace = constraints.pace.lower()
-
-    if pace == "relaxed":
-        return min(base_limit, 300)
-
-    if pace == "packed":
-        return max(base_limit, 600)
-
-    return base_limit
+async def _get_redis_client():
+    if not REDIS_URL or redis_async is None:
+        return None
+    try:
+        client = redis_async.from_url(
+            REDIS_URL,
+            encoding="utf-8",
+            decode_responses=True,
+        )
+        await client.ping()
+        return client
+    except Exception:
+        return None
 
 
-def get_effective_budget(
-    max_budget: float,
-    constraints: Optional[ReplanConstraints]
-):
-    if not constraints:
-        return max_budget
+async def _read_cached_edges(
+    client,
+    points: List[Tuple[float, float]],
+) -> Dict[Tuple[int, int], Tuple[float, float]]:
+    if client is None:
+        return {}
 
-    multiplier = max(
-        0.1,
-        min(constraints.budget_multiplier, 2.0)
-    )
+    keys = []
+    pairs = []
+    for i in range(len(points)):
+        for j in range(len(points)):
+            if i == j:
+                continue
+            lat1, lon1 = points[i]
+            lat2, lon2 = points[j]
+            keys.append(_edge_cache_key(lat1, lon1, lat2, lon2))
+            pairs.append((i, j))
 
-    return max_budget * multiplier
+    try:
+        values = await client.mget(keys)
+    except Exception:
+        return {}
+
+    result = {}
+    for pair, value in zip(pairs, values):
+        if not value:
+            continue
+        try:
+            payload = json.loads(value)
+            result[pair] = (
+                float(payload["distance_km"]),
+                float(payload["duration_min"]),
+            )
+        except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+            continue
+    return result
 
 
-def kmeans_clusters(
+async def _cache_edges(
+    client,
+    points: List[Tuple[float, float]],
+    edges: Dict[Tuple[int, int], Tuple[float, float]],
+) -> None:
+    if client is None or not edges:
+        return
+
+    try:
+        pipe = client.pipeline(transaction=False)
+        for (i, j), (distance_km, duration_min) in edges.items():
+            lat1, lon1 = points[i]
+            lat2, lon2 = points[j]
+            key = _edge_cache_key(lat1, lon1, lat2, lon2)
+            value = json.dumps({
+                "distance_km": round(distance_km, 6),
+                "duration_min": round(duration_min, 6),
+            })
+            pipe.set(key, value, ex=MATRIX_EDGE_TTL_SECONDS)
+        await pipe.execute()
+    except Exception:
+        return
+
+
+async def _fetch_osrm_full_matrix(
+    points: List[Tuple[float, float]],
+) -> Optional[Tuple[List[List[float]], List[List[float]]]]:
+    """
+    One OSRM Table request for all origin/POI pairs.
+    Returns road distance km + road duration minutes.
+
+    Public OSRM is appropriate for development/testing, not production SLA.
+    Set ROAD_MATRIX_BASE_URL to your own compatible routing service in production.
+    """
+    if not ROAD_MATRIX_ENABLED or httpx is None or len(points) < 2:
+        return None
+
+    # OSRM coordinate order is longitude,latitude.
+    coordinates = ";".join(f"{lon:.6f},{lat:.6f}" for lat, lon in points)
+    url = f"{ROAD_MATRIX_BASE_URL.rstrip('/')}/table/v1/driving/{coordinates}"
+
+    try:
+        async with httpx.AsyncClient(timeout=ROAD_MATRIX_TIMEOUT_SECONDS) as client:
+            response = await client.get(
+                url,
+                params={"annotations": "distance,duration"},
+            )
+            response.raise_for_status()
+            data = response.json()
+
+        durations = data.get("durations")
+        distances = data.get("distances")
+        n = len(points)
+
+        if (
+            not isinstance(durations, list)
+            or not isinstance(distances, list)
+            or len(durations) != n
+            or len(distances) != n
+        ):
+            return None
+
+        distance_matrix = [[0.0] * n for _ in range(n)]
+        time_matrix = [[0.0] * n for _ in range(n)]
+
+        for i in range(n):
+            for j in range(n):
+                if i == j:
+                    continue
+                d = distances[i][j]
+                t = durations[i][j]
+                if d is None or t is None:
+                    return None
+                distance_matrix[i][j] = float(d) / 1000.0
+                time_matrix[i][j] = float(t) / 60.0
+
+        return distance_matrix, time_matrix
+    except Exception:
+        return None
+
+
+def _build_haversine_matrix(
+    points: List[Tuple[float, float]],
+) -> Tuple[List[List[float]], List[List[float]]]:
+    n = len(points)
+    distance_matrix = [[0.0] * n for _ in range(n)]
+    time_matrix = [[0.0] * n for _ in range(n)]
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            d = calculate_distance(
+                points[i][0], points[i][1],
+                points[j][0], points[j][1],
+            )
+            t = travel_minutes_from_km(d)
+            distance_matrix[i][j] = distance_matrix[j][i] = d
+            time_matrix[i][j] = time_matrix[j][i] = t
+
+    return distance_matrix, time_matrix
+
+
+async def build_travel_matrix(
     attractions: List[Attraction],
-    k: int,
-    iterations: int = 15
-):
+    start_latitude: float,
+    start_longitude: float,
+) -> Tuple[List[List[float]], List[List[float]], Dict[str, Any]]:
     """
-    Deterministic lightweight k-means over latitude/longitude.
-    """
+    Matrix strategy:
+      1. Redis directed-edge cache
+      2. OSRM road-time/road-distance matrix
+      3. Haversine + average-speed fallback
 
-    if k <= 0 or not attractions:
+    Index 0 = actual trip origin.
+    Index i+1 = attractions[i].
+    """
+    points = [(start_latitude, start_longitude)] + [
+        (a.latitude, a.longitude) for a in attractions
+    ]
+    n = len(points)
+
+    redis_client = await _get_redis_client()
+    cached = await _read_cached_edges(redis_client, points)
+
+    required_edges = n * (n - 1)
+    if required_edges > 0 and len(cached) == required_edges:
+        distance_matrix = [[0.0] * n for _ in range(n)]
+        time_matrix = [[0.0] * n for _ in range(n)]
+
+        for (i, j), (distance_km, duration_min) in cached.items():
+            distance_matrix[i][j] = distance_km
+            time_matrix[i][j] = duration_min
+
+        if redis_client is not None:
+            await redis_client.aclose()
+
+        return distance_matrix, time_matrix, {
+            "source": "redis_road_edges",
+            "cacheHitEdges": len(cached),
+            "requiredEdges": required_edges,
+        }
+
+    road = await _fetch_osrm_full_matrix(points)
+
+    if road is not None:
+        distance_matrix, time_matrix = road
+
+        edges = {}
+        for i in range(n):
+            for j in range(n):
+                if i != j:
+                    edges[(i, j)] = (
+                        distance_matrix[i][j],
+                        time_matrix[i][j],
+                    )
+
+        await _cache_edges(redis_client, points, edges)
+
+        if redis_client is not None:
+            await redis_client.aclose()
+
+        return distance_matrix, time_matrix, {
+            "source": "osrm_road_matrix",
+            "cacheHitEdges": len(cached),
+            "requiredEdges": required_edges,
+            "cachedAfterFetch": bool(redis_client),
+        }
+
+    if redis_client is not None:
+        await redis_client.aclose()
+
+    distance_matrix, time_matrix = _build_haversine_matrix(points)
+    return distance_matrix, time_matrix, {
+        "source": "haversine_fallback",
+        "cacheHitEdges": len(cached),
+        "requiredEdges": required_edges,
+    }
+
+
+# ============================================================
+# 4. CAPACITY-AWARE MULTI-DAY PARTITIONING
+# ============================================================
+
+def initial_seed_indices(
+    attractions: List[Attraction],
+    total_days: int,
+    start_latitude: float,
+    start_longitude: float,
+) -> List[int]:
+    """
+    Deterministic farthest-point seeding.
+    Better than arbitrary K-means initialization and keeps clusters spread out.
+    """
+    if not attractions:
         return []
 
-    if len(attractions) <= k:
-        clusters = [[a] for a in attractions]
-        clusters += [
-            []
-            for _ in range(k - len(attractions))
-        ]
-        return clusters
-
-    sorted_by_pos = sorted(
-        attractions,
-        key=lambda a: (
-            a.latitude,
-            a.longitude
+    first = min(
+        range(len(attractions)),
+        key=lambda i: calculate_distance(
+            start_latitude, start_longitude,
+            attractions[i].latitude, attractions[i].longitude,
         )
     )
+    seeds = [first]
 
-    step = len(sorted_by_pos) / k
-
-    centroids = [
-        (
-            sorted_by_pos[int(i * step)].latitude,
-            sorted_by_pos[int(i * step)].longitude
-        )
-        for i in range(k)
-    ]
-
-    assignment = [0] * len(attractions)
-
-    for _ in range(iterations):
-
-        for i, attraction in enumerate(attractions):
-
-            best_cluster = 0
-            best_distance = float("inf")
-
-            for cluster_index, (
-                cluster_lat,
-                cluster_lon
-            ) in enumerate(centroids):
-
-                distance = calculate_distance(
-                    attraction.latitude,
-                    attraction.longitude,
-                    cluster_lat,
-                    cluster_lon
+    while len(seeds) < min(total_days, len(attractions)):
+        candidate = max(
+            (i for i in range(len(attractions)) if i not in seeds),
+            key=lambda i: min(
+                calculate_distance(
+                    attractions[i].latitude, attractions[i].longitude,
+                    attractions[s].latitude, attractions[s].longitude,
                 )
-
-                if distance < best_distance:
-                    best_distance = distance
-                    best_cluster = cluster_index
-
-            assignment[i] = best_cluster
-
-        sums = [
-            [0.0, 0.0, 0]
-            for _ in range(k)
-        ]
-
-        for i, attraction in enumerate(attractions):
-            cluster_index = assignment[i]
-
-            sums[cluster_index][0] += attraction.latitude
-            sums[cluster_index][1] += attraction.longitude
-            sums[cluster_index][2] += 1
-
-        centroids = [
-            (
-                sums[i][0] / sums[i][2],
-                sums[i][1] / sums[i][2]
+                for s in seeds
             )
-            if sums[i][2] > 0
-            else centroids[i]
-            for i in range(k)
-        ]
+        )
+        seeds.append(candidate)
 
-    clusters = [
-        []
-        for _ in range(k)
-    ]
+    return seeds
 
-    for i, attraction in enumerate(attractions):
-        clusters[assignment[i]].append(attraction)
+
+def capacity_aware_partition(
+    attractions: List[Attraction],
+    total_days: int,
+    daily_limit: int,
+    start_latitude: float,
+    start_longitude: float,
+) -> List[List[int]]:
+    """
+    Greedy capacitated geographic partition.
+
+    Unlike plain K-means, assignment cost includes:
+    - geographic distance to day centroid
+    - projected daily duration overload
+    - mild load-balance penalty
+
+    Returns attraction indices.
+    """
+    k = max(1, total_days)
+    clusters: List[List[int]] = [[] for _ in range(k)]
+    loads = [0.0] * k
+
+    seeds = initial_seed_indices(
+        attractions, k, start_latitude, start_longitude
+    )
+
+    for day, idx in enumerate(seeds):
+        clusters[day].append(idx)
+        loads[day] += attractions[idx].estimated_duration
+
+    assigned = set(seeds)
+
+    def centroid(day: int) -> Tuple[float, float]:
+        if not clusters[day]:
+            return start_latitude, start_longitude
+        return (
+            sum(attractions[i].latitude for i in clusters[day]) / len(clusters[day]),
+            sum(attractions[i].longitude for i in clusters[day]) / len(clusters[day]),
+        )
+
+    # Harder/longer POIs first reduces late capacity failures.
+    remaining = sorted(
+        (i for i in range(len(attractions)) if i not in assigned),
+        key=lambda i: (
+            attractions[i].estimated_duration,
+            attractions[i].score,
+        ),
+        reverse=True,
+    )
+
+    for idx in remaining:
+        a = attractions[idx]
+        best_day = 0
+        best_cost = float("inf")
+
+        for day in range(k):
+            c_lat, c_lon = centroid(day)
+            geo = calculate_distance(a.latitude, a.longitude, c_lat, c_lon)
+
+            projected = loads[day] + a.estimated_duration
+            overload = max(0.0, projected - daily_limit)
+            balance = loads[day] / max(daily_limit, 1)
+
+            assignment_cost = geo + 0.08 * overload + 1.5 * balance
+
+            if assignment_cost < best_cost:
+                best_cost = assignment_cost
+                best_day = day
+
+        clusters[best_day].append(idx)
+        loads[best_day] += a.estimated_duration
 
     return clusters
 
 
 # ============================================================
-# 3. ENDPOINTS
+# 5. ROUTE CONSTRUCTION + 2-OPT
+# ============================================================
+
+def route_distance(
+    route: List[int],
+    distance_matrix: List[List[float]],
+    start_node: int = 0,
+) -> float:
+    if not route:
+        return 0.0
+
+    total = distance_matrix[start_node][route[0] + 1]
+    for a, b in zip(route, route[1:]):
+        total += distance_matrix[a + 1][b + 1]
+    return total
+
+
+def nearest_neighbor_route(
+    cluster: List[int],
+    time_matrix: List[List[float]],
+    start_node: int = 0,
+) -> List[int]:
+    if not cluster:
+        return []
+
+    unvisited = set(cluster)
+    route: List[int] = []
+    current_node = start_node
+
+    while unvisited:
+        nxt = min(
+            unvisited,
+            key=lambda idx: time_matrix[current_node][idx + 1]
+        )
+        route.append(nxt)
+        unvisited.remove(nxt)
+        current_node = nxt + 1
+
+    return route
+
+
+def two_opt(
+    route: List[int],
+    distance_matrix: List[List[float]],
+    start_node: int = 0,
+    max_passes: int = 30,
+) -> List[int]:
+    """
+    Local search for an open path. Reverses route segments whenever distance improves.
+    """
+    best = route[:]
+    best_cost = route_distance(best, distance_matrix, start_node)
+
+    for _ in range(max_passes):
+        improved = False
+
+        for i in range(len(best) - 1):
+            for j in range(i + 1, len(best)):
+                candidate = best[:i] + list(reversed(best[i:j + 1])) + best[j + 1:]
+                cost = route_distance(candidate, distance_matrix, start_node)
+
+                if cost + EPS < best_cost:
+                    best = candidate
+                    best_cost = cost
+                    improved = True
+
+        if not improved:
+            break
+
+    return best
+
+
+# ============================================================
+# 6. SCHEDULE SIMULATION / TIME WINDOWS
+# ============================================================
+
+def simulate_route(
+    route: List[int],
+    attractions: List[Attraction],
+    distance_matrix: List[List[float]],
+    time_matrix: List[List[float]],
+    day_start_minute: int,
+    daily_limit: int,
+    day_end_minute: Optional[int],
+    start_node: int = 0,
+) -> Dict[str, Any]:
+    current_time = float(day_start_minute)
+    current_node = start_node
+
+    timeline = []
+    total_distance = 0.0
+    total_travel = 0.0
+    time_window_violation = 0.0
+
+    for idx in route:
+        node = idx + 1
+        attraction = attractions[idx]
+
+        leg_distance = distance_matrix[current_node][node]
+        leg_travel = time_matrix[current_node][node]
+
+        arrival = current_time + leg_travel
+        opening = parse_hhmm(attraction.opening_time)
+        closing = parse_hhmm(attraction.closing_time)
+
+        wait = 0.0
+        if opening is not None and arrival < opening:
+            wait = opening - arrival
+
+        visit_start = arrival + wait
+        departure = visit_start + attraction.estimated_duration
+
+        violation = 0.0
+        if closing is not None and departure > closing:
+            violation += departure - closing
+
+        if day_end_minute is not None and departure > day_end_minute:
+            violation += departure - day_end_minute
+
+        timeline.append({
+            **attraction_to_dict(attraction),
+            "distanceFromPreviousKm": round(leg_distance, 2),
+            "travelTimeFromPreviousMinutes": round(leg_travel, 2),
+            "arrivalTime": minutes_to_hhmm(arrival),
+            "waitMinutes": round(wait, 2),
+            "startTime": minutes_to_hhmm(visit_start),
+            "endTime": minutes_to_hhmm(departure),
+            "timeWindowViolationMinutes": round(violation, 2),
+        })
+
+        total_distance += leg_distance
+        total_travel += leg_travel
+        time_window_violation += violation
+        current_time = departure
+        current_node = node
+
+    elapsed = current_time - day_start_minute
+    overload = max(0.0, elapsed - daily_limit)
+
+    return {
+        "timeline": timeline,
+        "totalDistanceKm": total_distance,
+        "totalTravelMinutes": total_travel,
+        "elapsedMinutes": elapsed,
+        "overloadMinutes": overload,
+        "timeWindowViolationMinutes": time_window_violation,
+    }
+
+
+# ============================================================
+# 7. OBJECTIVE FUNCTION
+# ============================================================
+
+def backtracking_penalty(
+    route: List[int],
+    attractions: List[Attraction],
+) -> float:
+    """
+    Penalizes sharp reversals using successive displacement vectors.
+    0 means no detected reversal; larger means more zig-zag/backtracking.
+    """
+    if len(route) < 3:
+        return 0.0
+
+    penalty = 0.0
+
+    for a_idx, b_idx, c_idx in zip(route, route[1:], route[2:]):
+        a, b, c = attractions[a_idx], attractions[b_idx], attractions[c_idx]
+
+        v1 = (b.latitude - a.latitude, b.longitude - a.longitude)
+        v2 = (c.latitude - b.latitude, c.longitude - b.longitude)
+
+        n1 = math.hypot(v1[0], v1[1])
+        n2 = math.hypot(v2[0], v2[1])
+
+        if n1 <= EPS or n2 <= EPS:
+            continue
+
+        cosine = clamp(
+            (v1[0] * v2[0] + v1[1] * v2[1]) / (n1 * n2),
+            -1.0, 1.0,
+        )
+
+        # Negative cosine indicates reversal.
+        if cosine < 0:
+            penalty += -cosine
+
+    return penalty
+
+
+def evaluate_solution(
+    day_routes: List[List[int]],
+    attractions: List[Attraction],
+    distance_matrix: List[List[float]],
+    time_matrix: List[List[float]],
+    day_start_minute: int,
+    daily_limit: int,
+    day_end_minute: Optional[int],
+    budget: float,
+) -> Dict[str, Any]:
+    total_distance = 0.0
+    total_travel = 0.0
+    total_overload = 0.0
+    total_window_violation = 0.0
+    total_backtracking = 0.0
+
+    covered = {idx for route in day_routes for idx in route}
+    total_cost = sum(attractions[idx].average_cost for idx in covered)
+
+    simulations = []
+
+    for route in day_routes:
+        sim = simulate_route(
+            route,
+            attractions,
+            distance_matrix,
+            time_matrix,
+            day_start_minute,
+            daily_limit,
+            day_end_minute,
+        )
+        simulations.append(sim)
+
+        total_distance += sim["totalDistanceKm"]
+        total_travel += sim["totalTravelMinutes"]
+        total_overload += sim["overloadMinutes"]
+        total_window_violation += sim["timeWindowViolationMinutes"]
+        total_backtracking += backtracking_penalty(route, attractions)
+
+    budget_violation = max(0.0, total_cost - budget)
+    uncovered = max(0, len(attractions) - len(covered))
+
+    objective = (
+        W_TRAVEL * total_travel
+        + W_DISTANCE * total_distance
+        + W_BUDGET * budget_violation
+        + W_OVERLOAD * total_overload
+        + W_TIME_WINDOW * total_window_violation
+        + W_BACKTRACK * total_backtracking
+        + W_UNCOVERED * uncovered
+    )
+
+    return {
+        "objective": objective,
+        "totalDistanceKm": total_distance,
+        "totalTravelMinutes": total_travel,
+        "totalOverloadMinutes": total_overload,
+        "totalTimeWindowViolationMinutes": total_window_violation,
+        "totalBacktrackingPenalty": total_backtracking,
+        "totalCost": total_cost,
+        "budgetViolation": budget_violation,
+        "coveredCount": len(covered),
+        "uncoveredCount": uncovered,
+        "simulations": simulations,
+    }
+
+
+# ============================================================
+# 8. CROSS-DAY LOCAL SEARCH
+# ============================================================
+
+def optimize_cross_day(
+    day_routes: List[List[int]],
+    attractions: List[Attraction],
+    distance_matrix: List[List[float]],
+    time_matrix: List[List[float]],
+    day_start_minute: int,
+    daily_limit: int,
+    day_end_minute: Optional[int],
+    budget: float,
+    max_passes: int = 8,
+) -> Tuple[List[List[int]], Dict[str, Any]]:
+    """
+    Variable-neighborhood local search:
+    - relocate one POI between days
+    - swap one POI across days
+
+    Every accepted move must improve the global objective.
+    """
+    best_routes = [r[:] for r in day_routes]
+    best_eval = evaluate_solution(
+        best_routes, attractions, distance_matrix, time_matrix,
+        day_start_minute, daily_limit, day_end_minute, budget,
+    )
+
+    for _ in range(max_passes):
+        improved = False
+
+        # ---------- Relocate ----------
+        for src in range(len(best_routes)):
+            for dst in range(len(best_routes)):
+                if src == dst:
+                    continue
+
+                for pos in range(len(best_routes[src])):
+                    moved = best_routes[src][pos]
+
+                    for insert_at in range(len(best_routes[dst]) + 1):
+                        candidate = [r[:] for r in best_routes]
+                        candidate[src].pop(pos)
+                        candidate[dst].insert(insert_at, moved)
+
+                        # Re-optimize each affected day's order.
+                        candidate[src] = two_opt(
+                            candidate[src], distance_matrix
+                        )
+                        candidate[dst] = two_opt(
+                            candidate[dst], distance_matrix
+                        )
+
+                        ev = evaluate_solution(
+                            candidate, attractions, distance_matrix, time_matrix,
+                            day_start_minute, daily_limit, day_end_minute, budget,
+                        )
+
+                        if ev["objective"] + EPS < best_eval["objective"]:
+                            best_routes = candidate
+                            best_eval = ev
+                            improved = True
+                            break
+                    if improved:
+                        break
+                if improved:
+                    break
+            if improved:
+                break
+
+        if improved:
+            continue
+
+        # ---------- Swap ----------
+        for d1 in range(len(best_routes)):
+            for d2 in range(d1 + 1, len(best_routes)):
+                for i in range(len(best_routes[d1])):
+                    for j in range(len(best_routes[d2])):
+                        candidate = [r[:] for r in best_routes]
+                        candidate[d1][i], candidate[d2][j] = (
+                            candidate[d2][j], candidate[d1][i]
+                        )
+
+                        candidate[d1] = two_opt(candidate[d1], distance_matrix)
+                        candidate[d2] = two_opt(candidate[d2], distance_matrix)
+
+                        ev = evaluate_solution(
+                            candidate, attractions, distance_matrix, time_matrix,
+                            day_start_minute, daily_limit, day_end_minute, budget,
+                        )
+
+                        if ev["objective"] + EPS < best_eval["objective"]:
+                            best_routes = candidate
+                            best_eval = ev
+                            improved = True
+                            break
+                    if improved:
+                        break
+                if improved:
+                    break
+            if improved:
+                break
+
+        if not improved:
+            break
+
+    return best_routes, best_eval
+
+
+# ============================================================
+# 9. LOCKED ACTIVITY SUPPORT
+# ============================================================
+
+def locked_prefix_for_day(
+    day_number: int,
+    constraints: Optional[ReplanConstraints],
+) -> List[Dict[str, Any]]:
+    if (
+        not constraints
+        or constraints.target_day != day_number
+        or not constraints.locked_activities
+    ):
+        return []
+
+    return [
+        locked_activity_to_dict(activity)
+        for activity in constraints.locked_activities
+    ]
+
+
+# ============================================================
+# 10. ENDPOINTS
 # ============================================================
 
 @app.get("/")
 async def root():
     return {
-        "message": "TripMitra Optimization Engine is running!"
+        "message": "TripMitra Constraint-Aware Optimization Engine is running!"
     }
 
 
 @app.post("/generate-plan")
 async def generate_plan(payload: EngineRequest):
-
     constraints = payload.constraints
 
+    total_days = max(1, payload.total_days)
     effective_daily_limit = get_effective_daily_limit(
-        payload.daily_time_limit,
-        constraints
+        payload.daily_time_limit, constraints
     )
-
     effective_budget = get_effective_budget(
-        payload.preferences.max_budget,
-        constraints
+        payload.preferences.max_budget, constraints
+    )
+
+    day_start_minute = parse_hhmm(payload.day_start_time)
+    if day_start_minute is None:
+        day_start_minute = 9 * 60
+
+    explicit_day_end = parse_hhmm(payload.day_end_time)
+    derived_day_end = day_start_minute + effective_daily_limit
+    day_end_minute = (
+        min(explicit_day_end, derived_day_end)
+        if explicit_day_end is not None
+        else derived_day_end
     )
 
     # --------------------------------------------------------
-    # STEP A — Feasibility filtering
+    # A. FEASIBILITY FILTERING
     # --------------------------------------------------------
-
     feasible = [
-        attraction
-        for attraction in payload.attractions
-        if attraction.estimated_duration <= effective_daily_limit
+        a for a in payload.attractions
+        if 0 < a.estimated_duration <= effective_daily_limit
+        and -90 <= a.latitude <= 90
+        and -180 <= a.longitude <= 180
     ]
 
-    # Excluded category constraints
     if constraints and constraints.excluded_categories:
         feasible = [
-            attraction
-            for attraction in feasible
+            a for a in feasible
             if not attraction_matches_categories(
-                attraction,
-                constraints.excluded_categories
+                a, constraints.excluded_categories
             )
         ]
 
@@ -398,514 +1062,199 @@ async def generate_plan(payload: EngineRequest):
     if not feasible:
         return {
             "tripSummary": {
-                "totalDays": payload.total_days,
+                "totalDays": total_days,
                 "attractionsCovered": 0,
                 "totalEstimatedCost": 0,
                 "tripType": trip_type,
-                "replanned": constraints is not None
+                "replanned": constraints is not None,
+            },
+            "optimization": {
+                "algorithm": "constraint-aware-multi-day-local-search",
+                "objective": 0,
             },
             "days": [
-                {
-                    "dayNumber": day,
-                    "route": []
-                }
-                for day in range(
-                    1,
-                    payload.total_days + 1
-                )
-            ]
+                {"dayNumber": day, "route": []}
+                for day in range(1, total_days + 1)
+            ],
         }
 
     # --------------------------------------------------------
-    # STEP B — High-score threshold
+    # B. MATRIX CONSTRUCTION
     # --------------------------------------------------------
-
-    scores_sorted = sorted(
-        (
-            attraction.score
-            for attraction in feasible
-        ),
-        reverse=True
-    )
-
-    cutoff_index = max(
-        0,
-        int(len(scores_sorted) * 0.2) - 1
-    )
-
-    high_score_threshold = scores_sorted[
-        cutoff_index
-    ]
-
-    # --------------------------------------------------------
-    # STEP C — Budget/time setup
-    # --------------------------------------------------------
-
-    day_budget = (
-        effective_budget
-        / max(payload.total_days, 1)
-    )
-
-    avg_duration = max(
-        15,
-        sum(
-            attraction.estimated_duration
-            for attraction in feasible
-        ) / len(feasible)
-    )
-
-    day_clusters = kmeans_clusters(
+    distance_matrix, time_matrix, matrix_diagnostics = await build_travel_matrix(
         feasible,
-        payload.total_days
+        payload.start_latitude,
+        payload.start_longitude,
     )
 
-    for cluster in day_clusters:
-        cluster.sort(
-            key=lambda attraction: attraction.score,
-            reverse=True
+    # --------------------------------------------------------
+    # C. CAPACITY-AWARE DAY PARTITION
+    # --------------------------------------------------------
+    clusters = capacity_aware_partition(
+        feasible,
+        total_days,
+        effective_daily_limit,
+        payload.start_latitude,
+        payload.start_longitude,
+    )
+
+    # --------------------------------------------------------
+    # D. ORIGIN-AWARE INITIAL ROUTES + 2-OPT
+    # --------------------------------------------------------
+    initial_routes: List[List[int]] = []
+
+    for cluster in clusters:
+        seed_route = nearest_neighbor_route(
+            cluster,
+            time_matrix,
+            start_node=0,
+        )
+        improved_route = two_opt(
+            seed_route,
+            distance_matrix,
+            start_node=0,
+        )
+        initial_routes.append(improved_route)
+
+    baseline_eval = evaluate_solution(
+        initial_routes,
+        feasible,
+        distance_matrix,
+        time_matrix,
+        day_start_minute,
+        effective_daily_limit,
+        day_end_minute,
+        effective_budget,
+    )
+
+    # --------------------------------------------------------
+    # E. CROSS-DAY RELOCATE/SWAP LOCAL SEARCH
+    # --------------------------------------------------------
+    optimized_routes, optimized_eval = optimize_cross_day(
+        initial_routes,
+        feasible,
+        distance_matrix,
+        time_matrix,
+        day_start_minute,
+        effective_daily_limit,
+        day_end_minute,
+        effective_budget,
+    )
+
+    # --------------------------------------------------------
+    # F. OPTIONAL TARGET-DAY MAX-ACTIVITY CONSTRAINT
+    # --------------------------------------------------------
+    if (
+        constraints
+        and constraints.target_day is not None
+        and constraints.max_activities is not None
+        and 1 <= constraints.target_day <= len(optimized_routes)
+    ):
+        target_idx = constraints.target_day - 1
+        optimized_routes[target_idx] = optimized_routes[target_idx][
+            :max(0, constraints.max_activities)
+        ]
+
+        optimized_eval = evaluate_solution(
+            optimized_routes,
+            feasible,
+            distance_matrix,
+            time_matrix,
+            day_start_minute,
+            effective_daily_limit,
+            day_end_minute,
+            effective_budget,
         )
 
-    remaining = list(feasible)
-
+    # --------------------------------------------------------
+    # G. FINAL STRUCTURED TIMELINE
+    # --------------------------------------------------------
     itinerary = []
 
-    trip_total_cost = 0.0
-
-    soft_budget_cap = (
-        effective_budget * 1.05
-    )
-
-    # --------------------------------------------------------
-    # STEP D — Day optimization
-    # --------------------------------------------------------
-
-    for day_index in range(payload.total_days):
-
+    for day_index, route in enumerate(optimized_routes):
         day_number = day_index + 1
 
-        daily_route = []
-
-        time_spent_today = 0.0
-
-        current_lat = payload.start_latitude
-        current_lon = payload.start_longitude
-
-        used_categories = defaultdict(int)
-
-        is_target_day = (
-            constraints is not None
-            and constraints.target_day == day_number
+        sim = simulate_route(
+            route,
+            feasible,
+            distance_matrix,
+            time_matrix,
+            day_start_minute,
+            effective_daily_limit,
+            day_end_minute,
         )
 
-        # ----------------------------------------------------
-        # Locked activities
-        # ----------------------------------------------------
-
-        if is_target_day:
-
-            for locked in constraints.locked_activities:
-
-                locked_dict = locked_activity_to_dict(
-                    locked
-                )
-
-                daily_route.append(
-                    locked_dict
-                )
-
-                time_spent_today += (
-                    locked.estimated_duration
-                )
-
-                trip_total_cost += (
-                    locked.average_cost
-                )
-
-                category_key = (
-                    locked.category
-                    or (
-                        locked.categories[0]
-                        if locked.categories
-                        else "uncategorized"
-                    )
-                )
-
-                used_categories[
-                    category_key
-                ] += 1
-
-                if (
-                    locked.latitude is not None
-                    and locked.longitude is not None
-                ):
-                    current_lat = locked.latitude
-                    current_lon = locked.longitude
-
-        cluster_ids = (
-            {
-                id(attraction)
-                for attraction
-                in day_clusters[day_index]
-            }
-            if day_index < len(day_clusters)
-            else set()
-        )
-
-        # ----------------------------------------------------
-        # Dynamic stop count
-        # ----------------------------------------------------
-
-        max_stops_today = max(
-            3,
-            min(
-                8,
-                int(
-                    effective_daily_limit
-                    // avg_duration
-                )
-            )
-        )
-
-        if (
-            is_target_day
-            and constraints.max_activities is not None
-        ):
-            max_stops_today = max(
-                len(daily_route),
-                constraints.max_activities
-            )
-
-        # ----------------------------------------------------
-        # Greedy constrained optimization
-        # ----------------------------------------------------
-
-        print("\n===== OPTIMIZER DAY DEBUG =====")
-        print("Day number:", day_number)
-        print("Is target day:", is_target_day)
-        print("Effective daily limit:", effective_daily_limit)
-        print("Locked time consumed:", round(time_spent_today, 2))
-        print("Current position:", current_lat, current_lon)
-        print("Remaining candidate count:", len(remaining))
-        print("Max stops today:", max_stops_today)
-        print("Soft budget cap:", round(soft_budget_cap, 2))
-        print(
-            "Sample candidate durations:",
-            [
-                {
-                    "name": a.name,
-                    "duration": a.estimated_duration,
-                    "cost": a.average_cost,
-                    "score": a.score,
-                    "latitude": a.latitude,
-                    "longitude": a.longitude,
-                }
-                for a in remaining[:10]
-            ]
-        )
-        print("===============================\n")
-        
-        while (
-            remaining
-            and len(daily_route) < max_stops_today
-        ):
-
-            remaining_time = (
-                effective_daily_limit
-                - time_spent_today
-            )
-
-            if remaining_time <= 0:
-                print(
-                    f"[REPLAN DEBUG] Day {day_number}: "
-                    "no remaining time."
-                )
-                break
-
-            best_item = None
-            best_value = float("-inf")
-            best_leg_time = 0.0
-
-            rejection_stats = {
-                "time": 0,
-                "budget": 0,
-                "distance_score": 0,
-                "eligible": 0,
-            }
-
-            rejection_samples = {
-                "time": [],
-                "budget": [],
-                "distance_score": [],
-            }
-
-            for attraction in remaining:
-
-                distance = calculate_distance(
-                    current_lat,
-                    current_lon,
-                    attraction.latitude,
-                    attraction.longitude
-                )
-
-                travel_time_minutes = (
-                    distance / AVG_SPEED_KMH
-                ) * 60
-
-                total_leg_time = (
-                    travel_time_minutes
-                    + attraction.estimated_duration
-                )
-
-                if total_leg_time > remaining_time:
-                    rejection_stats["time"] += 1
-
-                    if len(rejection_samples["time"]) < 3:
-                        rejection_samples["time"].append({
-                            "name": attraction.name,
-                            "distance_km": round(distance, 2),
-                            "travel_min": round(travel_time_minutes, 2),
-                            "visit_min": attraction.estimated_duration,
-                            "total_leg_min": round(total_leg_time, 2),
-                            "remaining_min": round(remaining_time, 2),
-                        })
-
-                    continue
-
-                if (
-                    trip_total_cost
-                    + attraction.average_cost
-                    > soft_budget_cap
-                ):
-                    rejection_stats["budget"] += 1
-
-                    if len(rejection_samples["budget"]) < 3:
-                        rejection_samples["budget"].append({
-                            "name": attraction.name,
-                            "trip_cost_so_far": round(trip_total_cost, 2),
-                            "candidate_cost": attraction.average_cost,
-                            "soft_budget_cap": round(soft_budget_cap, 2),
-                        })
-
-                    continue
-
-                if (
-                    distance > 25
-                    and attraction.score
-                    < high_score_threshold
-                ):
-                    rejection_stats["distance_score"] += 1
-
-                    if len(rejection_samples["distance_score"]) < 3:
-                        rejection_samples["distance_score"].append({
-                            "name": attraction.name,
-                            "distance_km": round(distance, 2),
-                            "score": attraction.score,
-                            "high_score_threshold": high_score_threshold,
-                        })
-
-                    continue
-
-                rejection_stats["eligible"] += 1
-
-                category_key = (
-                    attraction.category
-                    or (
-                        attraction.categories[0]
-                        if attraction.categories
-                        else "uncategorized"
-                    )
-                )
-
-                repeat_penalty = (
-                    0.15
-                    if used_categories[
-                        category_key
-                    ] >= 2
-                    else 0.0
-                )
-
-                cluster_bonus = (
-                    0.15
-                    if id(attraction)
-                    in cluster_ids
-                    else 0.0
-                )
-
-                wiki_boost = 0.0
-
-                if attraction.has_wiki_link:
-                    wiki_boost = min(
-                        attraction.popularity / 100,
-                        0.15
-                    )
-
-                cost_ratio = min(
-                    attraction.average_cost
-                    / max(day_budget, 1),
-                    2
-                )
-
-                nearby_bonus = (
-                    0.08
-                    if distance < 2
-                    else 0.0
-                )
-
-                # --------------------------------------------
-                # Replanning-specific signals
-                # --------------------------------------------
-
-                preferred_category_bonus = 0.0
-
-                if (
-                    is_target_day
-                    and constraints.preferred_categories
-                    and attraction_matches_categories(
-                        attraction,
-                        constraints.preferred_categories
-                    )
-                ):
-                    preferred_category_bonus = 0.30
-
-                travel_penalty_multiplier = 0.03
-
-                if (
-                    is_target_day
-                    and constraints.minimize_travel
-                ):
-                    travel_penalty_multiplier = 0.12
-
-                # --------------------------------------------
-                # Final optimization value
-                # --------------------------------------------
-
-                value = (
-                    attraction.score
-                    - (
-                        distance
-                        * travel_penalty_multiplier
-                    )
-                    - (
-                        cost_ratio * 0.10
-                    )
-                    + (
-                        attraction.rating * 0.12
-                    )
-                    + cluster_bonus
-                    + nearby_bonus
-                    + wiki_boost
-                    + preferred_category_bonus
-                    - repeat_penalty
-                )
-
-                if value > best_value:
-                    best_value = value
-                    best_item = attraction
-                    best_leg_time = total_leg_time
-
-            print(f"\n[REPLAN DEBUG] Day {day_number}")
-            print(
-                f"Remaining time: {remaining_time:.2f} min"
-            )
-            print(
-                f"Current position: {current_lat}, {current_lon}"
-            )
-            print(
-                "Candidate rejection stats:",
-                rejection_stats
-            )
-
-            if any(rejection_samples.values()):
-                print(
-                    "Rejection samples:",
-                    rejection_samples
-                )
-
-            if best_item is not None:
-                print(
-                    "Selected:",
-                    best_item.name,
-                    "| value:",
-                    round(best_value, 4),
-                    "| leg time:",
-                    round(best_leg_time, 2),
-                    "min"
-                )
-            else:
-                print("NO CANDIDATE SELECTED")
-                break
-
-            daily_route.append(
-                attraction_to_dict(best_item)
-            )
-
-            time_spent_today += (
-                best_leg_time
-            )
-
-            trip_total_cost += (
-                best_item.average_cost
-            )
-
-            category_key = (
-                best_item.category
-                or (
-                    best_item.categories[0]
-                    if best_item.categories
-                    else "uncategorized"
-                )
-            )
-
-            used_categories[
-                category_key
-            ] += 1
-
-            current_lat = (
-                best_item.latitude
-            )
-
-            current_lon = (
-                best_item.longitude
-            )
-
-            remaining.remove(
-                best_item
-            )
+        locked_prefix = locked_prefix_for_day(day_number, constraints)
 
         itinerary.append({
             "dayNumber": day_number,
-            "route": daily_route
+            "route": locked_prefix + sim["timeline"],
+            "metrics": {
+                "distanceKm": round(sim["totalDistanceKm"], 2),
+                "travelMinutes": round(sim["totalTravelMinutes"], 2),
+                "elapsedMinutes": round(sim["elapsedMinutes"], 2),
+                "overloadMinutes": round(sim["overloadMinutes"], 2),
+                "timeWindowViolationMinutes": round(
+                    sim["timeWindowViolationMinutes"], 2
+                ),
+            },
         })
 
-    # --------------------------------------------------------
-    # STEP E — Response
-    # --------------------------------------------------------
+    baseline_objective = baseline_eval["objective"]
+    optimized_objective = optimized_eval["objective"]
+
+    improvement_percent = (
+        ((baseline_objective - optimized_objective) / baseline_objective) * 100
+        if baseline_objective > EPS
+        else 0.0
+    )
 
     return {
         "tripSummary": {
-            "totalDays": payload.total_days,
-            "attractionsCovered": sum(
-                len(day["route"])
-                for day in itinerary
-            ),
-            "totalEstimatedCost": round(
-                trip_total_cost,
-                2
-            ),
+            "totalDays": total_days,
+            "attractionsCovered": optimized_eval["coveredCount"],
+            "totalEstimatedCost": round(optimized_eval["totalCost"], 2),
             "tripType": trip_type,
             "replanned": constraints is not None,
-            "targetDay": (
-                constraints.target_day
-                if constraints
-                else None
-            ),
-            "effectiveBudget": round(
-                effective_budget,
-                2
-            ),
-            "effectiveDailyTimeLimit": (
-                effective_daily_limit
-            )
+            "targetDay": constraints.target_day if constraints else None,
+            "effectiveBudget": round(effective_budget, 2),
+            "effectiveDailyTimeLimit": effective_daily_limit,
+            "originAware": True,
         },
-        "days": itinerary
+        "optimization": {
+            "matrix": matrix_diagnostics,
+            "algorithm": (
+                "origin-aware-road-matrix"
+                "+redis-directed-edge-cache"
+                "+capacity-aware-partition"
+                "+nearest-neighbor"
+                "+2-opt"
+                "+time-window-simulation"
+                "+cross-day-relocate-swap"
+            ),
+            "baselineObjective": round(baseline_objective, 3),
+            "optimizedObjective": round(optimized_objective, 3),
+            "objectiveImprovementPercent": round(improvement_percent, 2),
+            "totalDistanceKm": round(optimized_eval["totalDistanceKm"], 2),
+            "totalTravelMinutes": round(optimized_eval["totalTravelMinutes"], 2),
+            "budgetViolation": round(optimized_eval["budgetViolation"], 2),
+            "overloadMinutes": round(optimized_eval["totalOverloadMinutes"], 2),
+            "timeWindowViolationMinutes": round(
+                optimized_eval["totalTimeWindowViolationMinutes"], 2
+            ),
+            "backtrackingPenalty": round(
+                optimized_eval["totalBacktrackingPenalty"], 3
+            ),
+            "uncoveredCount": optimized_eval["uncoveredCount"],
+            "objectiveWeights": {
+                "travel": W_TRAVEL,
+                "distance": W_DISTANCE,
+                "budgetViolation": W_BUDGET,
+                "dailyOverload": W_OVERLOAD,
+                "timeWindowViolation": W_TIME_WINDOW,
+                "backtracking": W_BACKTRACK,
+                "uncovered": W_UNCOVERED,
+            },
+        },
+        "days": itinerary,
     }

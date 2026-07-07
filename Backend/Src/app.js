@@ -17,7 +17,6 @@ import walletRoutes from "./routes/wallet.routes.js";
 
 
 
-
 const app = express();
 
 app.use(
@@ -54,5 +53,6 @@ app.use((err, req, res, next) => {
     message: "Something broke on the server"
   });
 });
+
 
 export default app;
