@@ -221,39 +221,87 @@ const getRouteEndTime = (place, startTime, duration) => {
 };
 
 const buildOptimizationMetadata = (generatedPlan) => {
-  const optimization = generatedPlan?.optimization || {};
-  const matrix = optimization.matrix || {};
+  const optimization =
+    generatedPlan?.optimization || {};
+
+  const matrix =
+    optimization?.matrix || {};
+
+  const summary =
+    generatedPlan?.tripSummary || {};
+
+  const algorithms =
+    Array.isArray(optimization.algorithms)
+      ? optimization.algorithms
+          .map((item) => item?.name)
+          .filter(Boolean)
+      : [];
 
   return {
-    algorithm: optimization.algorithm || null,
-    matrixSource: matrix.source || null,
-    cacheHitEdges: Number(matrix.cacheHitEdges || 0),
-    requiredEdges: Number(matrix.requiredEdges || 0),
+    algorithm:
+      algorithms.length > 0
+        ? algorithms.join(" + ")
+        : null,
+
+    matrixSource:
+      matrix.provider || null,
+
+    cacheHitEdges: 0,
+
+    requiredEdges: 0,
+
     baselineObjective:
-      Number.isFinite(Number(optimization.baselineObjective))
-        ? Number(optimization.baselineObjective)
+      Number.isFinite(
+        Number(
+          summary.initialRouteDistanceKm
+        )
+      )
+        ? Number(
+            summary.initialRouteDistanceKm
+          )
         : null,
+
     optimizedObjective:
-      Number.isFinite(Number(optimization.optimizedObjective))
-        ? Number(optimization.optimizedObjective)
+      Number.isFinite(
+        Number(
+          summary.optimizedRouteDistanceKm
+        )
+      )
+        ? Number(
+            summary.optimizedRouteDistanceKm
+          )
         : null,
-    improvementPercent: Number(
-      optimization.objectiveImprovementPercent ??
-      optimization.improvementPercent ??
-      0
-    ),
-    totalDistanceKm: Number(optimization.totalDistanceKm || 0),
-    totalTravelMinutes: Number(optimization.totalTravelMinutes || 0),
-    budgetViolation: Number(optimization.budgetViolation || 0),
-    overloadMinutes: Number(optimization.overloadMinutes || 0),
-    timeWindowViolationMinutes: Number(
-      optimization.timeWindowViolationMinutes || 0
-    ),
-    backtrackingPenalty: Number(
-      optimization.backtrackingPenalty || 0
-    ),
-    uncoveredCount: Number(optimization.uncoveredCount || 0),
-    optimizedAt: new Date(),
+
+    improvementPercent:
+      Number(
+        summary.improvementPercent || 0
+      ),
+
+    totalDistanceKm:
+      Number(
+        summary.totalDistanceKm || 0
+      ),
+
+    totalTravelMinutes:
+      Number(
+        summary.totalTravelMinutes || 0
+      ),
+
+    budgetViolation: 0,
+
+    overloadMinutes: 0,
+
+    timeWindowViolationMinutes: 0,
+
+    backtrackingPenalty: 0,
+
+    uncoveredCount:
+      Number(
+        summary.unscheduledPlaces || 0
+      ),
+
+    optimizedAt:
+      new Date(),
   };
 };
 
@@ -284,7 +332,7 @@ const estimateDiscoveryCost = (
 
 // Cutoff used when scheduling a new activity so we never wrap an
 // insertion past the optimizer's operating window (day_end_time: "20:00").
-const DAY_END_MINUTES = 24 * 60; // 1200
+const DAY_END_MINUTES = 20 * 60; // 1200
 
 const normalizeTitle = (title) =>
   String(title || "")
@@ -898,17 +946,26 @@ if (totalOptimizedPlaces === 0) {
             "Trip optimizer returned an invalid day structure. Existing itinerary was not changed.",
         });
       }
-
-      const malformedPlace =
-        dayData.route.find(
-          (place) =>
-            !place ||
-            typeof place.name !== "string" ||
-            !place.name.trim() ||
-            !Number.isFinite(Number(place.latitude)) ||
-            !Number.isFinite(Number(place.longitude))
-        );
-
+const malformedPlace =
+  dayData.route.find(
+    (place) =>
+      !place ||
+      typeof place.name !== "string" ||
+      !place.name.trim() ||
+      !Number.isFinite(
+        Number(place.latitude)
+      ) ||
+      !Number.isFinite(
+        Number(place.longitude)
+      ) ||
+      !normalizeOptimizerTime(
+        place.startTime
+      ) ||
+      !normalizeOptimizerTime(
+        place.endTime
+      )
+  );
+    
       if (malformedPlace) {
         return res.status(502).json({
           success: false,
@@ -1135,55 +1192,103 @@ if (
     const generatedSummary =
       generatedPlan.tripSummary || {};
 
-    const normalizedTripSummary = {
-      totalDays:
+  const normalizedTripSummary = {
+  totalDays,
+
+  attractionsCovered:
+    Number(
+      generatedSummary.scheduledPlaces ??
+      totalOptimizedPlaces
+    ) || 0,
+
+  totalEstimatedCost:
+    optimizerAttractions.reduce(
+      (sum, place) =>
+        sum +
         Number(
-          generatedSummary.totalDays ??
-          totalDays
-        ) || totalDays,
-
-      attractionsCovered:
-  Number(
-    generatedSummary.attractionsCovered ??
-    totalOptimizedPlaces
-  ) || 0,
-
-      totalEstimatedCost:
-        Number(
-          generatedSummary.totalEstimatedCost ??
-          optimizerAttractions.reduce(
-            (sum, place) =>
-              sum +
-              Number(place.average_cost || 0),
-            0
-          )
-        ) || 0,
-
-      tripType:
-        String(
-          generatedSummary.tripType ??
-          trip.tripType ??
-          ""
+          place.average_cost || 0
         ),
+      0
+    ),
 
-      effectiveBudget:
-        Number(
-          generatedSummary.effectiveBudget ??
-          trip.budget ??
-          0
-        ) || 0,
+  tripType:
+    String(
+      trip.tripType || ""
+    ),
 
-      effectiveDailyTimeLimit:
-        Number(
-          generatedSummary.effectiveDailyTimeLimit ??
-          getDailyTimeLimit(
-            trip.travelStyle
-          )
-        ) || 0,
+  effectiveBudget:
+    Number(
+      trip.budget || 0
+    ),
 
-      originAware:
-        true,
-    };
+  effectiveDailyTimeLimit:
+    getDailyTimeLimit(
+      trip.travelStyle
+    ),
+
+  originAware:
+    true,
+
+  selectedPlaces:
+    Number(
+      generatedSummary.selectedPlaces ??
+      optimizerAttractions.length
+    ),
+
+  scheduledPlaces:
+    Number(
+      generatedSummary.scheduledPlaces ??
+      totalOptimizedPlaces
+    ),
+
+  unscheduledPlaces:
+    Number(
+      generatedSummary.unscheduledPlaces ??
+      0
+    ),
+
+  totalDistanceKm:
+    Number(
+      generatedSummary.totalDistanceKm ??
+      0
+    ),
+
+  totalTravelMinutes:
+    Number(
+      generatedSummary.totalTravelMinutes ??
+      0
+    ),
+
+  totalWaitMinutes:
+    Number(
+      generatedSummary.totalWaitMinutes ??
+      0
+    ),
+
+  initialRouteDistanceKm:
+    Number(
+      generatedSummary.initialRouteDistanceKm ??
+      0
+    ),
+
+  optimizedRouteDistanceKm:
+    Number(
+      generatedSummary.optimizedRouteDistanceKm ??
+      0
+    ),
+
+  distanceReducedKm:
+    Number(
+      generatedSummary.distanceReducedKm ??
+      0
+    ),
+
+  improvementPercent:
+    Number(
+      generatedSummary.improvementPercent ??
+      0
+    ),
+};
 
     const session =
       await mongoose.startSession();
@@ -1307,11 +1412,13 @@ if (
               optimizationMetadata,
 
               aiScore:
-                Number(
-                  generatedPlan.tripScore ||
-                  optimizationMetadata.improvementPercent ||
-                  0
-                ),
+  Number(
+    generatedPlan?.tripSummary
+      ?.improvementPercent ??
+    optimizationMetadata
+      .improvementPercent ??
+    0
+  ),
             },
             {
               session,
@@ -1333,41 +1440,47 @@ if (
     } finally {
       await session.endSession();
     }
+return res.status(201).json({
+  success: true,
 
-    return res.status(201).json({
-      success: true,
+  message:
+    "Optimized trip created successfully.",
 
-      message:
-        "Optimized trip created successfully.",
+  tripId:
+    trip._id,
 
-      tripId:
-        trip._id,
+  origin: {
+    name:
+      trip.origin,
 
-      origin: {
-        name:
-          trip.origin,
+    ...locations.origin,
+  },
 
-        ...locations.origin,
-      },
+  destination: {
+    name:
+      trip.destination,
 
-      destination: {
-        name:
-          trip.destination,
+    ...locations.destination,
+  },
 
-        ...locations.destination,
-      },
+  optimization:
+    generatedPlan.optimization ||
+    null,
 
-      optimization:
-        generatedPlan.optimization ||
-        null,
+  tripSummary:
+    normalizedTripSummary,
 
-      tripSummary:
-        normalizedTripSummary,
+  unscheduledPlaces:
+    Array.isArray(
+      generatedPlan.unscheduledPlaces
+    )
+      ? generatedPlan.unscheduledPlaces
+      : [],
 
-      days:
-        finalItinerary,
-    });
-  } catch (error) {
+  days:
+    finalItinerary,
+});}
+     catch (error) {
     console.error(
       "Planner Engine Error:",
       error
@@ -1602,6 +1715,12 @@ export const getRecommendations = async (req, res) => {
 };
 
 export const replanTripDay = async (req, res) => {
+    return res.status(501).json({
+    success: false,
+    code: "REPLAN_DISABLED",
+    message:
+      "Day replanning is temporarily unavailable. You can still ask for nearby hotels, restaurants, cafes, and attractions.",
+  });
   try {
     const { id } = req.params;
 
@@ -2877,28 +2996,28 @@ export const handleCopilotMessage = async (
         },
       });
 
+if (
+  intent.intent ===
+  "REPLAN_DAY"
+) {
+  return res.status(200).json({
+    success: true,
 
+    intent:
+      "REPLAN_DAY",
+
+    action:
+      "REPLAN_UNAVAILABLE",
+
+    interpretedIntent:
+      intent,
+
+    message:
+      "Day replanning is temporarily unavailable. You can still ask for nearby hotels, restaurants, cafes, and attractions.",
+  });
+}
     // Pure replanning request — no discovery component at all.
-    if (
-      intent.intent ===
-      "REPLAN_DAY"
-    ) {
-      return res.status(200).json({
-        success: true,
-
-        intent:
-          "REPLAN_DAY",
-
-        action:
-          "REPLAN_REQUIRED",
-
-        interpretedIntent:
-          intent,
-
-        message:
-          "This request should be processed by the adaptive replanning workflow.",
-      });
-    }
+    
 
     // From here on we're doing discovery — either the whole message was
     // a discovery request (DISCOVER_NEARBY), or it was a COMBINED
@@ -3153,11 +3272,11 @@ export const handleCopilotMessage = async (
       ...(isCombined
         ? {
             replan: {
-              action: "REPLAN_REQUIRED",
+              action: "REPLAN_UNAVAILABLE",
               instruction:
                 intent.replan?.instruction || message,
               message:
-                "Discovery suggestions are included above. The budget/pace changes in this message should also be sent to the replanning workflow.",
+                  "Nearby discovery suggestions are available, but day replanning is temporarily disabled.",
             },
           }
         : {}),
