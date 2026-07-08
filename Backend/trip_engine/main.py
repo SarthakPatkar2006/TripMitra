@@ -605,46 +605,101 @@ def capacity_aware_partition(
 
 
 # ============================================================
-# 5. ROUTE CONSTRUCTION + 2-OPT (LOCK-AWARE, ENDPOINT-CONTINUOUS)
+# 5. ROUTE CONSTRUCTION + 2-OPT
+#    (LOCK-AWARE, ORIGIN/UNANCHORED STARTS)
 # ============================================================
-
 def route_distance(
     route: List[int],
     distance_matrix: List[List[float]],
     start_node: int = 0,
 ) -> float:
+    """
+    Calculate route distance.
+
+    Anchored day:
+      include distance from external start node
+      to the first POI.
+
+    Unanchored day:
+      route already starts from its selected
+      medoid-like POI, so only count POI-to-POI edges.
+    """
     if not route:
         return 0.0
 
-    total = distance_matrix[start_node][route[0] + 1]
-    for a, b in zip(route, route[1:]):
-        total += distance_matrix[a + 1][b + 1]
+    total = 0.0
+
+    if start_node != -1:
+        total += distance_matrix[
+            start_node
+        ][route[0] + 1]
+
+    for i in range(
+        len(route) - 1
+    ):
+        from_node = route[i] + 1
+
+        to_node = route[i + 1] + 1
+
+        total += distance_matrix[
+            from_node
+        ][to_node]
+
     return total
 
-
 def nearest_neighbor_route(
-    cluster: List[int],
-    time_matrix: List[List[float]],
+    poi_indices: List[int],
+    distance_matrix: List[List[float]],
     start_node: int = 0,
 ) -> List[int]:
-    if not cluster:
+    """
+    Build an initial route using nearest-neighbor.
+
+    Anchored day:
+      start from external matrix node, e.g. trip origin.
+
+    Unanchored day:
+      choose a medoid-like POI from the day's cluster,
+      then continue with nearest-neighbor.
+    """
+    if not poi_indices:
         return []
 
-    unvisited = set(cluster)
+    unvisited = set(poi_indices)
     route: List[int] = []
-    current_node = start_node
+
+    if start_node == -1:
+        first_poi = choose_cluster_start(
+            poi_indices,
+            distance_matrix,
+        )
+
+        if first_poi is None:
+            return []
+
+        route.append(first_poi)
+        unvisited.remove(first_poi)
+
+        current_node = first_poi + 1
+
+    else:
+        current_node = start_node
 
     while unvisited:
-        nxt = min(
+        next_poi = min(
             unvisited,
-            key=lambda idx: time_matrix[current_node][idx + 1]
+            key=lambda poi_idx:
+                distance_matrix[
+                    current_node
+                ][poi_idx + 1],
         )
-        route.append(nxt)
-        unvisited.remove(nxt)
-        current_node = nxt + 1
+
+        route.append(next_poi)
+        unvisited.remove(next_poi)
+
+        current_node = next_poi + 1
 
     return route
-
 
 def enforce_fixed_positions(
     route: List[int],
@@ -725,23 +780,108 @@ def locks_on_correct_days(
                 return False
     return True
 
-
 def start_nodes_for(
     day_routes: List[List[int]],
     origin_node: int = 0,
 ) -> List[int]:
     """
-    Endpoint-continuity: day i (i>0) starts wherever day i-1 ended.
-    Falls back to the true trip origin for day 0, or if all prior
-    days are empty.
+    Initial-plan semantics:
+
+    Day 1 starts from the real trip origin.
+
+    Day 2+ have no known stay anchor yet, so they
+    start without an external inherited POI anchor.
+
+    A future live-replan flow may explicitly provide
+    a hotel/stay/current-location anchor.
     """
-    nodes = []
-    last_node = origin_node
-    for route in day_routes:
-        nodes.append(last_node)
-        if route:
-            last_node = route[-1] + 1
-    return nodes
+    return [
+        origin_node if day_idx == 0 else -1
+        for day_idx in range(len(day_routes))
+    ]
+def choose_cluster_start(
+    route: List[int],
+    distance_matrix: List[List[float]],
+) -> Optional[int]:
+    """
+    Choose a medoid-like first POI for an unanchored day.
+
+    The selected POI minimizes total road distance
+    to all other POIs assigned to that day.
+    """
+    if not route:
+        return None
+
+    if len(route) == 1:
+        return route[0]
+
+    best_poi = None
+    best_cost = float("inf")
+
+    for candidate in route:
+        candidate_node = candidate + 1
+
+        total_cost = 0.0
+
+        for other in route:
+            if other == candidate:
+                continue
+
+            other_node = other + 1
+
+            total_cost += distance_matrix[
+                candidate_node
+            ][other_node]
+
+        if total_cost < best_cost:
+            best_cost = total_cost
+            best_poi = candidate
+
+    return best_poi
+
+
+def resolve_required_first_poi(
+    route: List[int],
+    distance_matrix: List[List[float]],
+    start_node: int,
+    fixed_positions: Optional[Dict[int, int]] = None,
+) -> Optional[int]:
+    """
+    For unanchored days (start_node == -1), determine which POI is
+    *required* to occupy position 0 of the final route:
+
+      - if some activity has an exact fixed position of 0, that
+        activity always wins (fixed-position semantics take priority
+        over medoid selection);
+      - otherwise, the cluster-medoid POI (choose_cluster_start) is
+        the required first stop, since Day 2+ have no external anchor
+        and should start from the geographically central POI in their
+        cluster.
+
+    Returns None for anchored days (start_node != -1) or empty routes,
+    since there is no unanchored first-POI requirement to protect.
+    Order-independent: only the *set* of POIs in `route` matters, not
+    their current arrangement.
+    """
+    if start_node != -1 or not route:
+        return None
+
+    fixed_positions = fixed_positions or {}
+    route_set = set(route)
+
+    for idx, position in fixed_positions.items():
+        if idx in route_set and int(position) == 0:
+            return idx
+
+    # Exclude items pinned to some other exact slot from medoid
+    # candidacy -- they cannot be forced to the front, so they
+    # shouldn't be selected as the "required" first POI either.
+    fixed_idx_set = set(fixed_positions.keys())
+    candidates = [i for i in route if i not in fixed_idx_set]
+    if not candidates:
+        candidates = route
+
+    return choose_cluster_start(candidates, distance_matrix)
 
 
 def two_opt(
@@ -756,17 +896,47 @@ def two_opt(
     2-opt local search for an open path starting at start_node.
     Locked activities cannot be reversed directly, and exact fixed
     positions are restored before every candidate evaluation.
+
+    For unanchored days (start_node == -1), the required first POI
+    (an exact fixed-slot-0 activity, or otherwise the cluster medoid)
+    is seeded into position 0 up front, and ordinary 2-opt reversals
+    are prevented from displacing it -- a reversal beginning at index
+    0 always swaps a different element into the front, which would
+    silently break the "day starts from the medoid" guarantee.
     """
     locked_indices = locked_indices or set()
     fixed_positions = fixed_positions or {}
 
     best = enforce_fixed_positions(route, fixed_positions)
+
+    required_first = resolve_required_first_poi(
+        best, distance_matrix, start_node, fixed_positions
+    )
+
+    if (
+        required_first is not None
+        and best
+        and best[0] != required_first
+        and required_first not in fixed_positions
+    ):
+        # No fixed-slot-0 activity is claiming this position, so the
+        # medoid is free to be moved to the front. Fixed positions are
+        # then re-applied in case this shifted anything else.
+        reordered = [required_first] + [i for i in best if i != required_first]
+        best = enforce_fixed_positions(reordered, fixed_positions)
+
     best_cost = route_distance(best, distance_matrix, start_node)
 
     for _ in range(max_passes):
         improved = False
 
         for i in range(len(best) - 1):
+            if i == 0 and required_first is not None:
+                # Reversing a segment starting at index 0 always moves
+                # a different POI into the required first slot; skip it
+                # to preserve the unanchored day's medoid/fixed start.
+                continue
+
             for j in range(i + 1, len(best)):
                 segment = best[i:j + 1]
 
@@ -814,12 +984,20 @@ def simulate_route(
     total_travel = 0.0
     time_window_violation = 0.0
 
-    for idx in route:
+    for position, idx in enumerate(route):
         node = idx + 1
         attraction = attractions[idx]
 
-        leg_distance = distance_matrix[current_node][node]
-        leg_travel = time_matrix[current_node][node]
+        # Day 2+ initial planning may be unanchored (current_node == -1).
+        # The first POI is already the chosen cluster-medoid start, so
+        # there is no external inbound travel leg to simulate, and the
+        # sentinel must never be used to index the matrices.
+        if current_node == -1 and position == 0:
+            leg_distance = 0.0
+            leg_travel = 0.0
+        else:
+            leg_distance = distance_matrix[current_node][node]
+            leg_travel = time_matrix[current_node][node]
 
         arrival = current_time + leg_travel
         opening = parse_hhmm(attraction.opening_time)
@@ -1001,7 +1179,8 @@ def evaluate_solution(
 
 
 # ============================================================
-# 8. CROSS-DAY LOCAL SEARCH (LOCK-AWARE, ENDPOINT-CONTINUOUS)
+# 8. CROSS-DAY LOCAL SEARCH
+#    (LOCK-AWARE, DAY-START-AWARE)
 # ============================================================
 
 def optimize_cross_day(
@@ -1027,8 +1206,9 @@ def optimize_cross_day(
       relocate/swap alone can't change total selected cost)
 
     Locked/fixed-position activities are never relocated, swapped, or
-    dropped. Start nodes are recomputed after every accepted move so
-    endpoint continuity between days is preserved.
+    dropped. Start nodes are recomputed after candidate moves so
+    Day 1 remains origin-aware and Day 2+ remain unanchored until an
+    explicit live anchor is provided.
     """
     locked_indices = locked_indices or set()
     fixed_positions = fixed_positions or {}
@@ -1038,6 +1218,26 @@ def optimize_cross_day(
 
     def reoptimize_day(route: List[int], start_node: int) -> List[int]:
         route = enforce_fixed_positions(route, fixed_positions)
+
+        if start_node == -1 and route:
+            # A relocate/swap/drop just changed this day's cluster
+            # membership, so the previous medoid may no longer be the
+            # best (or even present) first POI -- recompute it before
+            # handing off to 2-opt, which will also protect it during
+            # local search.
+            required_first = resolve_required_first_poi(
+                route, distance_matrix, start_node, fixed_positions
+            )
+            if (
+                required_first is not None
+                and route[0] != required_first
+                and required_first not in fixed_positions
+            ):
+                reordered = [required_first] + [
+                    i for i in route if i != required_first
+                ]
+                route = enforce_fixed_positions(reordered, fixed_positions)
+
         return two_opt(
             route,
             distance_matrix,
@@ -1367,31 +1567,44 @@ async def generate_plan(payload: EngineRequest):
         clusters[target_idx].extend(sorted(locked_indices))
 
     # --------------------------------------------------------
-    # G. ORIGIN-AWARE, ENDPOINT-CONTINUOUS INITIAL ROUTES + 2-OPT
+    # G. ORIGIN-AWARE / UNANCHORED INITIAL ROUTES + 2-OPT
+    #
+    #    Day 1 is origin-aware (start_node = 0).
+    #    Day 2+ have no known stay anchor and use the sentinel
+    #    start_node = -1, resolved internally via a cluster-medoid
+    #    start. No previous day's endpoint is ever inherited.
     # --------------------------------------------------------
     initial_routes: List[List[int]] = []
-    running_start_node = 0
 
-    for cluster in clusters:
+    for day_idx, cluster in enumerate(clusters):
+        route_start_node = (
+            0
+            if day_idx == 0
+            else -1
+        )
+
         seed_route = nearest_neighbor_route(
             cluster,
-            time_matrix,
-            start_node=running_start_node,
+            distance_matrix,
+            start_node=route_start_node,
         )
+
         seed_route = enforce_fixed_positions(
-            seed_route, fixed_position_for_index
+            seed_route,
+            fixed_position_for_index,
         )
+
         improved_route = two_opt(
             seed_route,
             distance_matrix,
-            start_node=running_start_node,
+            start_node=route_start_node,
             locked_indices=locked_indices,
             fixed_positions=fixed_position_for_index,
         )
-        initial_routes.append(improved_route)
 
-        if improved_route:
-            running_start_node = improved_route[-1] + 1
+        initial_routes.append(
+            improved_route
+        )
 
     baseline_start_nodes = start_nodes_for(initial_routes)
     baseline_eval = evaluate_solution(
@@ -1456,11 +1669,22 @@ async def generate_plan(payload: EngineRequest):
                 kept.append(idx)
                 free_kept += 1
 
-        optimized_routes[target_idx] = enforce_fixed_positions(
-            kept, fixed_position_for_index
-        )
+        trimmed_route = enforce_fixed_positions(
+             kept,
+             fixed_position_for_index,
+)       
+        trimmed_start_nodes = start_nodes_for(
+    optimized_routes
+)        
+        optimized_routes[target_idx] = two_opt(
+    trimmed_route,
+    distance_matrix,
+    start_node=trimmed_start_nodes[target_idx],
+    locked_indices=locked_indices,
+    fixed_positions=fixed_position_for_index,
+)
 
-        trimmed_start_nodes = start_nodes_for(optimized_routes)
+        
         optimized_eval = evaluate_solution(
             optimized_routes,
             all_attractions,
@@ -1566,9 +1790,10 @@ async def generate_plan(payload: EngineRequest):
                 "+time-window-simulation"
                 "+cross-day-relocate-swap-drop"
                 "+locked-activity-fixed-positions"
-                "+endpoint-continuity"
+                "+cluster-medoid-unanchored-starts"
                 "+normalized-budget-objective"
             ),
+            "dayStartStrategy": "origin-day1-cluster-medoid-day2plus",
             "baselineObjective": round(baseline_objective, 3),
             "optimizedObjective": round(optimized_objective, 3),
             "objectiveImprovementPercent": round(improvement_percent, 2),

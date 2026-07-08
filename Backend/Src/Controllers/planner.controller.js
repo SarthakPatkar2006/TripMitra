@@ -12,8 +12,15 @@ import { generatePlaceSummary } from "../Services/aiSummary.service.js";
 import { estimateCost } from "../Services/costEstimator.service.js";
 import { estimateDuration } from "../Services/durationEstimator.service.js";
 import { getPlaceImage } from "../Services/image.service.js";
-import { extractAICopilotIntent } from "../Services/aiReplanIntent.service.js";
+import {
+  extractAIReplanIntent,
+  extractAICopilotIntent,
+} from "../Services/aiReplanIntent.service.js";
 
+import {
+  fetchCandidatePlaces,
+  fetchNearbyPlaces,
+} from "../Services/retrieval.service.js";
 import {
   getTripFinanceSummary,
 } from "../Services/finance.service.js";
@@ -21,14 +28,68 @@ import {
   fetchHybridCandidatePlaces,
 } from "../Services/placeRetrievalOrchestrator.service.js";
 
-import {
-  fetchNearbyPlaces,
-} from "../Services/retrieval.service.js";
-const getUserId = (req) => req.user?._id || req.user?.id || null;
 
-const hasValidCoordinates = (location) =>
-  Number.isFinite(Number(location?.latitude)) &&
-  Number.isFinite(Number(location?.longitude));
+const getUserId = (req) => req.user?._id || req.user?.id || null;
+const hasValidCoordinates = (location) => {
+  const latitude = location?.latitude;
+  const longitude = location?.longitude;
+
+  if (
+    latitude === null ||
+    latitude === undefined ||
+    latitude === "" ||
+    longitude === null ||
+    longitude === undefined ||
+    longitude === ""
+  ) {
+    return false;
+  }
+
+  const lat = Number(latitude);
+  const lon = Number(longitude);
+
+  return (
+    Number.isFinite(lat) &&
+    Number.isFinite(lon) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lon >= -180 &&
+    lon <= 180 &&
+    !(lat === 0 && lon === 0)
+  );
+};
+const hasValidLatLon = (
+  latitude,
+  longitude
+) => {
+  if (
+    latitude === null ||
+    latitude === undefined ||
+    latitude === "" ||
+    longitude === null ||
+    longitude === undefined ||
+    longitude === ""
+  ) {
+    return false;
+  }
+
+  const lat =
+    Number(latitude);
+
+  const lon =
+    Number(longitude);
+
+  return (
+    Number.isFinite(lat) &&
+    Number.isFinite(lon) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lon >= -180 &&
+    lon <= 180 &&
+    !(lat === 0 && lon === 0)
+  );
+};
+
 
 const resolveAndPersistTripLocations = async (trip) => {
   let originLocation = hasValidCoordinates(trip.originLocation)
@@ -223,7 +284,7 @@ const estimateDiscoveryCost = (
 
 // Cutoff used when scheduling a new activity so we never wrap an
 // insertion past the optimizer's operating window (day_end_time: "20:00").
-const DAY_END_MINUTES = 20 * 60; // 1200
+const DAY_END_MINUTES = 24 * 60; // 1200
 
 const normalizeTitle = (title) =>
   String(title || "")
@@ -252,8 +313,50 @@ function timeToMinutes(time) {
 
   return hours * 60 + minutes;
 }
+function estimateTravelMinutes(
+  distanceKm
+) {
+  const AVG_CITY_SPEED_KMH = 25;
 
+  return Math.max(
+    5,
+    Math.ceil(
+      (distanceKm / AVG_CITY_SPEED_KMH) * 60
+    )
+  );
+}
+function calculateDistanceKm(
+  lat1,
+  lon1,
+  lat2,
+  lon2
+) {
+  const R = 6371;
 
+  const toRadians = (value) =>
+    value * Math.PI / 180;
+
+  const dLat =
+    toRadians(lat2 - lat1);
+
+  const dLon =
+    toRadians(lon2 - lon1);
+
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRadians(lat1)) *
+      Math.cos(toRadians(lat2)) *
+      Math.sin(dLon / 2) ** 2;
+
+  const c =
+    2 *
+    Math.atan2(
+      Math.sqrt(a),
+      Math.sqrt(1 - a)
+    );
+
+  return R * c;
+}
 function minutesToTime(totalMinutes) {
   const normalized =
     ((Math.round(totalMinutes) % 1440) + 1440) % 1440;
@@ -300,22 +403,34 @@ const isMealActivity = (activity) =>
   activity.category === "meal";
 
 
-const buildLockedActivityPayload = (activity) => ({
-  activity_id: activity._id.toString(),
 
-  name: activity.title,
+const buildLockedActivityPayload = (
+  activity,
+  position
+) => ({
+  activity_id:
+    activity._id.toString(),
+
+  name:
+    activity.title,
 
   latitude:
-    activity.coordinates?.latitude ?? null,
+    activity.coordinates?.latitude ??
+    null,
 
   longitude:
-    activity.coordinates?.longitude ?? null,
+    activity.coordinates?.longitude ??
+    null,
 
   average_cost:
-    Number(activity.estimatedCost || 0),
+    Number(
+      activity.estimatedCost || 0
+    ),
 
   estimated_duration:
-    Number(activity.estimatedDuration || 60),
+    Number(
+      activity.estimatedDuration || 60
+    ),
 
   category:
     activity.category || null,
@@ -327,8 +442,12 @@ const buildLockedActivityPayload = (activity) => ({
 
   formatted:
     activity.location || null,
-});
 
+  position:
+    Number.isInteger(position)
+      ? position
+      : null,
+});
 
 const sanitizeOptimizerAttraction = (place) => ({
   name: String(place.name || "").trim(),
@@ -409,7 +528,11 @@ const createReplanExplanation = ({
     afterRoute.reduce(
       (total, place) =>
         total +
-        Number(place.average_cost || 0),
+        Number(
+  place.average_cost ??
+  place.estimatedCost ??
+  0
+),
       0
     );
 
@@ -594,11 +717,7 @@ export const createAITrip = async (req, res) => {
     const originLon =
       locations.origin.longitude;
 
-    const destinationLat =
-      locations.destination.latitude;
-
-    const destinationLon =
-      locations.destination.longitude;
+   
 
     const startDate = new Date(trip.startDate);
     const endDate = new Date(trip.endDate);
@@ -745,7 +864,26 @@ export const createAITrip = async (req, res) => {
           "Trip optimizer returned an empty plan. Existing itinerary was not changed.",
       });
     }
+const totalOptimizedPlaces =
+  generatedPlan.days.reduce(
+    (total, day) => {
+      const route =
+        Array.isArray(day.route)
+          ? day.route
+          : [];
 
+      return total + route.length;
+    },
+    0
+  );
+
+if (totalOptimizedPlaces === 0) {
+  return res.status(502).json({
+    success: false,
+    message:
+      "Trip optimizer could not produce a feasible itinerary. Existing itinerary was not changed.",
+  });
+}
     /*
      * Validate the complete optimizer response before touching MongoDB.
      */
@@ -779,7 +917,43 @@ export const createAITrip = async (req, res) => {
         });
       }
     }
+const receivedDayNumbers =
+  generatedPlan.days.map(
+    (day) => Number(day.dayNumber)
+  );
 
+const uniqueDayNumbers =
+  new Set(receivedDayNumbers);
+
+const hasInvalidDayNumber =
+  receivedDayNumbers.some(
+    (dayNumber) =>
+      !Number.isInteger(dayNumber) ||
+      dayNumber < 1 ||
+      dayNumber > totalDays
+  );
+
+if (
+  hasInvalidDayNumber ||
+  uniqueDayNumbers.size !==
+    receivedDayNumbers.length
+) {
+  return res.status(502).json({
+    success: false,
+    message:
+      "Trip optimizer returned duplicate or out-of-range day numbers. Existing itinerary was not changed.",
+  });
+}
+
+if (
+  generatedPlan.days.length !== totalDays
+) {
+  return res.status(502).json({
+    success: false,
+    message:
+      "Trip optimizer returned an incomplete day plan. Existing itinerary was not changed.",
+  });
+}
     const itineraryDocs = [];
     const activityDocsByDay = [];
 
@@ -969,10 +1143,10 @@ export const createAITrip = async (req, res) => {
         ) || totalDays,
 
       attractionsCovered:
-        Number(
-          generatedSummary.attractionsCovered ??
-          optimizerAttractions.length
-        ) || 0,
+  Number(
+    generatedSummary.attractionsCovered ??
+    totalOptimizedPlaces
+  ) || 0,
 
       totalEstimatedCost:
         Number(
@@ -1226,30 +1400,52 @@ export const getRecommendations = async (req, res) => {
       });
     }
 
-    const hasAccess = await userCanAccessTrip(trip, userId);
+    const hasAccess =
+      await userCanAccessTrip(
+        trip,
+        userId
+      );
 
     if (!hasAccess) {
       return res.status(403).json({
         success: false,
-        message: "You are not authorized to view recommendations",
+        message:
+          "You are not authorized to view recommendations",
       });
     }
 
     const locations =
-      await resolveAndPersistTripLocations(trip);
+      await resolveAndPersistTripLocations(
+        trip
+      );
 
-    /*
-     * Recommendation retrieval remains destination-centered.
-     * Origin is used only by the optimization engine.
-     */
     const cityLat =
-      locations.destination.latitude;
+      Number(
+        locations?.destination?.latitude
+      );
 
     const cityLon =
-      locations.destination.longitude;
+      Number(
+        locations?.destination?.longitude
+      );
 
-    const startDate = new Date(trip.startDate);
-    const endDate = new Date(trip.endDate);
+    if (
+      !Number.isFinite(cityLat) ||
+      !Number.isFinite(cityLon) ||
+      (cityLat === 0 && cityLon === 0)
+    ) {
+      return res.status(422).json({
+        success: false,
+        message:
+          "Destination coordinates could not be resolved.",
+      });
+    }
+
+    const startDate =
+      new Date(trip.startDate);
+
+    const endDate =
+      new Date(trip.endDate);
 
     const totalDays =
       Math.ceil(
@@ -1257,16 +1453,49 @@ export const getRecommendations = async (req, res) => {
           (1000 * 60 * 60 * 24)
       ) + 1;
 
+    if (
+      !Number.isInteger(totalDays) ||
+      totalDays < 1
+    ) {
+      return res.status(400).json({
+        success: false,
+        message:
+          "Trip dates are invalid.",
+      });
+    }
+
     const radius =
       getSearchRadius(totalDays);
 
-    const rawPlaces =
+    const retrievalResult =
       await fetchHybridCandidatePlaces({
         latitude: cityLat,
         longitude: cityLon,
         tripType: trip.tripType,
         radius,
       });
+
+    const rawPlaces =
+      Array.isArray(retrievalResult)
+        ? retrievalResult
+        : Array.isArray(
+            retrievalResult?.places
+          )
+          ? retrievalResult.places
+          : [];
+
+    if (rawPlaces.length === 0) {
+      return res.status(200).json({
+        success: true,
+        destination:
+          trip.destination,
+        tripType:
+          trip.tripType,
+        totalDays,
+        count: 0,
+        recommendations: [],
+      });
+    }
 
     const deduplicated =
       deduplicatePlaces(rawPlaces);
@@ -1294,26 +1523,46 @@ export const getRecommendations = async (req, res) => {
                 place.name
               );
 
+            const rawEstimatedCost =
+              Number(
+                place.average_cost ??
+                estimateCost(
+                  place.categories || []
+                )
+              );
+
+            const rawEstimatedDuration =
+              Number(
+                place.estimated_duration ??
+                estimateDuration(
+                  place.categories || []
+                )
+              );
+
             return {
               ...place,
 
               image,
 
               estimatedCost:
-                Number(
-                  place.average_cost ??
-                  estimateCost(
-                    place.categories || []
-                  )
-                ) || 0,
+                Number.isFinite(
+                  rawEstimatedCost
+                )
+                  ? Math.max(
+                      0,
+                      rawEstimatedCost
+                    )
+                  : 0,
 
               estimatedDuration:
-                Number(
-                  place.estimated_duration ??
-                  estimateDuration(
-                    place.categories || []
-                  )
-                ) || 60,
+                Number.isFinite(
+                  rawEstimatedDuration
+                )
+                  ? Math.max(
+                      15,
+                      rawEstimatedDuration
+                    )
+                  : 60,
             };
           }
         )
@@ -1341,9 +1590,12 @@ export const getRecommendations = async (req, res) => {
       error
     );
 
-    return res.status(500).json({
+    return res.status(
+      error.statusCode || 500
+    ).json({
       success: false,
       message:
+        error.message ||
         "Failed to fetch recommendations",
     });
   }
@@ -1615,26 +1867,64 @@ export const replanTripDay = async (req, res) => {
         trip
       );
 
-    const cityLat =
-      locations.destination.latitude;
+   const cityLat =
+  Number(
+    locations?.destination?.latitude
+  );
 
-    const cityLon =
-      locations.destination.longitude;
+const cityLon =
+  Number(
+    locations?.destination?.longitude
+  );
+
+if (
+  !Number.isFinite(cityLat) ||
+  !Number.isFinite(cityLon) ||
+  (cityLat === 0 && cityLon === 0)
+) {
+  return res.status(422).json({
+    success: false,
+    message:
+      "Destination coordinates could not be resolved.",
+  });
+}
 
     /*
      * Day 1 must route from the trip's actual origin (matrix node 0),
      * matching the behavior in createAITrip. Every other day routes
      * from the destination, since the traveler is already there.
      */
-    const replanStartLat =
-      normalizedDayNumber === 1
-        ? locations.origin.latitude
-        : cityLat;
+   const firstExistingActivity =
+  existingActivities.find(
+    (activity) =>
+      hasValidCoordinates(
+        activity.coordinates
+      )
+  );
 
-    const replanStartLon =
-      normalizedDayNumber === 1
-        ? locations.origin.longitude
-        : cityLon;
+const replanStartLat =
+  normalizedDayNumber === 1
+    ? Number(
+        locations.origin.latitude
+      )
+    : firstExistingActivity
+      ? Number(
+          firstExistingActivity
+            .coordinates.latitude
+        )
+      : cityLat;
+
+const replanStartLon =
+  normalizedDayNumber === 1
+    ? Number(
+        locations.origin.longitude
+      )
+    : firstExistingActivity
+      ? Number(
+          firstExistingActivity
+            .coordinates.longitude
+        )
+      : cityLon;
 
 
     const startDate =
@@ -1669,25 +1959,32 @@ export const replanTripDay = async (req, res) => {
       );
 
 
-    const rawPlaces =
-      await fetchHybridCandidatePlaces({
-        latitude:
-          cityLat,
+const retrievalResult =
+  await fetchHybridCandidatePlaces({
+    latitude: cityLat,
+    longitude: cityLon,
+    tripType: trip.tripType,
+    radius,
+  });
 
-        longitude:
-          cityLon,
-
-        tripType:
-          trip.tripType,
-
-        radius,
-      });
-
-
-    const deduplicated =
-      deduplicatePlaces(
-        rawPlaces
-      );
+const rawPlaces =
+  Array.isArray(retrievalResult)
+    ? retrievalResult
+    : Array.isArray(retrievalResult?.places)
+      ? retrievalResult.places
+      : [];
+const deduplicated =
+  rawPlaces.length > 0
+    ? deduplicatePlaces(rawPlaces)
+    : [];
+if (deduplicated.length === 0) {
+  return res.status(422).json({
+    success: false,
+    message:
+      "No suitable places were found for replanning. Existing itinerary was not changed.",
+  });
+}
+    
 
 
     const filtered =
@@ -1811,24 +2108,45 @@ export const replanTripDay = async (req, res) => {
         );
 
 
-    const lockedPayload =
-      lockedActivities
-        .map(
-          buildLockedActivityPayload
+  const activityPositionMap =
+  new Map(
+    existingActivities.map(
+      (activity, index) => [
+        activity._id.toString(),
+        index,
+      ]
+    )
+  );
+
+const lockedPayload =
+  lockedActivities.map(
+    (activity) =>
+      buildLockedActivityPayload(
+        activity,
+        activityPositionMap.get(
+          activity._id.toString()
         )
-        .filter(
-          (activity) =>
-            Number.isFinite(
-              Number(
-                activity.latitude
-              )
-            ) &&
-            Number.isFinite(
-              Number(
-                activity.longitude
-              )
-            )
-        );
+      )
+  );
+
+const invalidLockedCoordinates =
+  lockedPayload.filter(
+    (activity) =>
+      !hasValidLatLon(
+        activity.latitude,
+        activity.longitude
+      )
+  );
+
+if (
+  invalidLockedCoordinates.length > 0
+) {
+  return res.status(422).json({
+    success: false,
+    message:
+      "One or more locked activities do not contain valid coordinates. Existing itinerary was not changed.",
+  });
+}
 
 
     const constraints = {
@@ -1861,16 +2179,17 @@ export const replanTripDay = async (req, res) => {
 
 
     const pythonPayload = {
-      preferences: {
-        max_budget:
-          Number(
-            trip.budget
-          ),
+     preferences: {
+  max_budget:
+    Number(
+      trip.budget || 0
+    ),
 
-        interests: [
-          trip.tripType,
-        ],
-      },
+  interests:
+    trip.tripType
+      ? [trip.tripType]
+      : [],
+},
 
       attractions:
         candidatePool,
@@ -1945,6 +2264,16 @@ export const replanTripDay = async (req, res) => {
 
       generatedPlan =
         pythonResponse.data;
+        if (
+  generatedPlan?.optimization
+    ?.locksOnCorrectDays === false
+) {
+  return res.status(502).json({
+    success: false,
+    message:
+      "AI optimizer reported invalid locked-activity day placement. Existing itinerary was not changed.",
+  });
+}
     } catch (engineError) {
       console.error(
         "Replan optimizer error:",
@@ -1960,50 +2289,63 @@ export const replanTripDay = async (req, res) => {
     }
 
 
-    const optimizedDay =
-      generatedPlan?.days?.[0];
+ const optimizedDay =
+  generatedPlan?.days?.[0];
 
-    if (
-      !optimizedDay ||
-      !Array.isArray(
-        optimizedDay.route
+if (
+  !optimizedDay ||
+  !Array.isArray(optimizedDay.route)
+) {
+  return res.status(502).json({
+    success: false,
+    message:
+      "AI optimizer returned an invalid day plan. Existing itinerary was not changed.",
+  });
+}
+
+if (
+  Number(optimizedDay.dayNumber) !==
+  normalizedDayNumber
+) {
+  return res.status(502).json({
+    success: false,
+    message:
+      "AI optimizer returned the wrong target day. Existing itinerary was not changed.",
+  });
+}
+if (
+  optimizedDay.route.length === 0
+) {
+  return res.status(502).json({
+    success: false,
+    message:
+      "AI optimizer returned an empty route. Existing itinerary was not changed.",
+  });
+}
+const invalidRoutePlace =
+  optimizedDay.route.find(
+    (place) =>
+      !place ||
+      typeof place.name !== "string" ||
+      !place.name.trim() ||
+      !Number.isFinite(
+        Number(place.latitude)
+      ) ||
+      !Number.isFinite(
+        Number(place.longitude)
       )
-    ) {
-      return res.status(502).json({
-        success: false,
-        message:
-          "AI optimizer returned an invalid day plan. Existing itinerary was not changed.",
-      });
-    }
+  );
+
+if (invalidRoutePlace) {
+  return res.status(502).json({
+    success: false,
+    message:
+      "AI optimizer returned malformed attraction data. Existing itinerary was not changed.",
+  });
+}
+   
 
 
-    const malformedPlace =
-      optimizedDay.route.find(
-        (place) =>
-          !place ||
-          typeof place.name !==
-            "string" ||
-          !place.name.trim() ||
-          !Number.isFinite(
-            Number(
-              place.latitude
-            )
-          ) ||
-          !Number.isFinite(
-            Number(
-              place.longitude
-            )
-          )
-      );
-
-
-    if (malformedPlace) {
-      return res.status(502).json({
-        success: false,
-        message:
-          "AI optimizer returned malformed route data. Existing itinerary was not changed.",
-      });
-    }
 
 
     const lockedNames =
@@ -2056,19 +2398,20 @@ export const replanTripDay = async (req, res) => {
      * Preserve optimizer schedule.
      * Do not recalculate with Node distance math after road-matrix optimization.
      */
-    const timeSlots =
-      optimizedDay.route.map(
-        (place) => ({
-          time:
-            getRouteStartTime(place),
-          label:
-            place.name,
-          place,
-          isMeal:
-            false,
-        })
-      );
+   const timeSlots =
+  optimizedDay.route.map(
+    (place) => ({
+      time:
+        getRouteStartTime(
+          place
+        ),
 
+      label:
+        place.name,
+
+      place,
+    })
+  );
     if (
       timeSlots.some(
         (slot) =>
@@ -2090,64 +2433,7 @@ export const replanTripDay = async (req, res) => {
       const slot of
       timeSlots
     ) {
-      if (
-        slot.isMeal
-      ) {
-        const mealDuration = 60;
-
-        const mealEndTime =
-          minutesToTime(
-            timeToMinutes(slot.time) + mealDuration
-          );
-
-        newActivities.push({
-          itineraryId:
-            day._id,
-
-          title:
-            slot.label,
-
-          normalizedTitle:
-            normalizeTitle(
-              slot.label
-            ),
-
-          category:
-            "meal",
-
-          location:
-            trip.destination,
-
-          coordinates: {
-            latitude:
-              cityLat,
-
-            longitude:
-              cityLon,
-          },
-
-          description:
-            `${slot.label} break`,
-
-          startTime:
-            slot.time,
-
-          endTime:
-            mealEndTime,
-
-          estimatedCost:
-            300,
-
-          estimatedDuration:
-            mealDuration,
-
-          source:
-            "system",
-        });
-
-        continue;
-      }
-
+      
 
       const place =
         slot.place;
@@ -2183,12 +2469,24 @@ export const replanTripDay = async (req, res) => {
         );
 
 
-      const duration =
-        Number(
-          place.estimated_duration ||
-          lockedMatch?.estimatedDuration ||
-          60
-        );
+      const rawDuration =
+  Number(
+    place.estimated_duration ??
+    place.estimatedDuration ??
+    lockedMatch?.estimatedDuration ??
+    60
+  );
+
+const duration =
+  Number.isFinite(rawDuration)
+    ? Math.max(
+        15,
+        Math.min(
+          rawDuration,
+          480
+        )
+      )
+    : 60;
 
 
       const endTime =
@@ -2256,22 +2554,22 @@ export const replanTripDay = async (req, res) => {
 
         endTime,
 
-        estimatedCost:
-          Number(
-            place.average_cost ||
-            lockedMatch?.estimatedCost ||
-            0
-          ),
+       estimatedCost:
+  Number(
+    place.average_cost ??
+    lockedMatch?.estimatedCost ??
+    0
+  ) || 0,
 
         estimatedDuration:
           duration,
 
         rating:
-          Number(
-            place.rating ||
-            lockedMatch?.rating ||
-            0
-          ),
+  Number(
+    place.rating ??
+    lockedMatch?.rating ??
+    0
+  ) || 0,
 
         source:
           lockedMatch?.source ||
@@ -2345,35 +2643,45 @@ export const replanTripDay = async (req, res) => {
     }
 
 
-    const updatedActivities =
-      await Activity.find({
-        itineraryId:
-          day._id,
-      }).sort({
-        startTime:
-          1,
-      });
+   const updatedActivities =
+  await Activity.find({
+    itineraryId: day._id,
+  }).sort({
+    startTime: 1,
+  });
 
+const maxActivitiesConstraintSatisfied =
+  generatedPlan?.tripSummary
+    ?.maxActivitiesConstraintSatisfied ??
+  null;
 
-    return res.status(200).json({
-      success: true,
+return res.status(200).json({
+  success: true,
 
-      message:
-        "Trip day replanned successfully.",
+  message:
+    "Trip day replanned successfully.",
 
-      tripId:
-        trip._id,
+  tripId:
+    trip._id,
 
-      dayNumber:
-        normalizedDayNumber,
+  dayNumber:
+    normalizedDayNumber,
 
-      constraints,
+  constraints,
 
-      explanation,
+  explanation,
 
-      activities:
-        updatedActivities,
-    });
+  maxActivitiesConstraintSatisfied,
+
+  optimization:
+    generatedPlan.optimization || null,
+
+  tripSummary:
+    generatedPlan.tripSummary || null,
+
+  activities:
+    updatedActivities,
+});
   } catch (error) {
     console.error(
       "Replan Error:",
@@ -2387,22 +2695,22 @@ export const replanTripDay = async (req, res) => {
     });
   }
 };
-
-export const copilotTripAction = async (req, res) => {
+export const handleCopilotMessage = async (
+  req,
+  res
+) => {
   try {
     const { id } =
       req.params;
 
+    const {
+      message,
+      targetDay,
+    } = req.body;
+
 
     const userId =
       getUserId(req);
-
-
-    const {
-      message,
-      currentDayNumber,
-      currentActivityId,
-    } = req.body;
 
 
     if (
@@ -2413,22 +2721,38 @@ export const copilotTripAction = async (req, res) => {
       return res.status(400).json({
         success: false,
         message:
-          "A message is required.",
+          "Copilot message is required.",
+      });
+    }
+
+
+    const parsedTargetDay =
+      Number(targetDay);
+
+
+    if (
+      !Number.isInteger(
+        parsedTargetDay
+      ) ||
+      parsedTargetDay < 1
+    ) {
+      return res.status(400).json({
+        success: false,
+        message:
+          "targetDay must be a positive integer.",
       });
     }
 
 
     const trip =
-      await Trip.findById(
-        id
-      );
+      await Trip.findById(id);
 
 
     if (!trip) {
       return res.status(404).json({
         success: false,
         message:
-          "Trip not found",
+          "Trip not found.",
       });
     }
 
@@ -2444,278 +2768,225 @@ export const copilotTripAction = async (req, res) => {
       return res.status(403).json({
         success: false,
         message:
-          "You are not authorized to use Trip Copilot for this trip",
+          "You are not authorized to access this trip.",
       });
     }
+
+
+    const startDate =
+      new Date(
+        trip.startDate
+      );
+
+    const endDate =
+      new Date(
+        trip.endDate
+      );
+
+
+    const totalDays =
+      Math.ceil(
+        (
+          endDate -
+          startDate
+        ) /
+        (
+          1000 *
+          60 *
+          60 *
+          24
+        )
+      ) + 1;
+
+
+    // Clamp instead of rejecting: a stale/out-of-range day picked on the
+    // client shouldn't block a general discovery query.
+    const safeTargetDay =
+      parsedTargetDay > totalDays
+        ? 1
+        : parsedTargetDay;
+
+
+    let targetItinerary =
+      await Itinerary.findOne({
+        tripId: trip._id,
+        dayNumber: safeTargetDay,
+      });
+
+
+    // --------------------------------------
+    // Empty/missing day support
+    // --------------------------------------
+    // Copilot discovery must work even when
+    // no itinerary schedule exists yet.
+    const existingActivities =
+      targetItinerary
+        ? await Activity.find({
+            itineraryId:
+              targetItinerary._id,
+          }).sort({
+            startTime: 1,
+            createdAt: 1,
+          })
+        : [];
+
+    const nonMealActivities =
+      existingActivities.filter(
+        (activity) =>
+          !isMealActivity(
+            activity
+          )
+      );
+
+
+    const currentDayCost =
+      getActivityCostTotal(
+        nonMealActivities
+      );
 
 
     const intent =
-      await extractAICopilotIntent(
-        message
-      );
+      await extractAICopilotIntent({
+        instruction:
+          message,
+
+        targetDay:
+          safeTargetDay,
+
+        tripContext: {
+          destination:
+            trip.destination,
+
+          tripType:
+            trip.tripType,
+
+          travelStyle:
+            trip.travelStyle,
+
+          budget:
+            Number(
+              trip.budget || 0
+            ),
+
+          totalDays,
+
+          currentDayCost,
+
+          currentActivityCount:
+            nonMealActivities.length,
+        },
+      });
 
 
+    // Pure replanning request — no discovery component at all.
     if (
-      !intent ||
-      intent.action ===
-        "unsupported"
+      intent.intent ===
+      "REPLAN_DAY"
     ) {
-      return res.status(400).json({
-        success: false,
+      return res.status(200).json({
+        success: true,
+
+        intent:
+          "REPLAN_DAY",
+
+        action:
+          "REPLAN_REQUIRED",
+
+        interpretedIntent:
+          intent,
+
         message:
-          "I could not understand that trip request.",
+          "This request should be processed by the adaptive replanning workflow.",
       });
     }
 
+    // From here on we're doing discovery — either the whole message was
+    // a discovery request (DISCOVER_NEARBY), or it was a COMBINED
+    // request and we run the discovery half now while flagging the
+    // replan half for the client to forward separately.
+    const isCombined = intent.intent === "COMBINED";
+    const discoveryIntent = isCombined ? intent.discovery : intent;
+
+    if (!discoveryIntent) {
+      return res.status(502).json({
+        success: false,
+        message:
+          "AI copilot returned an unrecognized intent.",
+      });
+    }
 
     /*
-     * =========================================================
-     * REPLAN FLOW
-     * =========================================================
+     * Resolve discovery anchor.
      */
-    if (
-      intent.action ===
-      "replan"
-    ) {
-      const targetDay =
-        Number(
-          intent.dayNumber ??
-          currentDayNumber
-        );
-
-
-      if (
-        !Number.isInteger(
-          targetDay
-        ) ||
-        targetDay < 1
-      ) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Please specify which day you want to replan.",
-        });
-      }
-
-
-      req.body = {
-        dayNumber:
-          targetDay,
-
-        budgetMultiplier:
-          intent.budgetMultiplier ??
-          1,
-
-        minimizeTravel:
-          intent.minimizeTravel ??
-          false,
-
-        maxActivities:
-          intent.maxActivities ??
-          null,
-
-        pace:
-          intent.pace ??
-          null,
-
-        preferredCategories:
-          intent.preferredCategories ??
-          [],
-
-        excludedCategories:
-          intent.excludedCategories ??
-          [],
-
-        lockedActivityIds:
-          intent.lockedActivityIds ??
-          [],
-      };
-
-
-      return replanTripDay(
-        req,
-        res
-      );
-    }
-
-
-    /*
-     * =========================================================
-     * DISCOVERY FLOW
-     * =========================================================
-     */
-
-    const discoveryIntent =
-      intent;
-
-
-    const normalizedDayNumber =
-      Number(
-        discoveryIntent.dayNumber ??
-        currentDayNumber
-      );
-
-
-    let day =
-      null;
-
-
-    if (
-      Number.isInteger(
-        normalizedDayNumber
-      ) &&
-      normalizedDayNumber > 0
-    ) {
-      day =
-        await Itinerary.findOne({
-          tripId:
-            trip._id,
-
-          dayNumber:
-            normalizedDayNumber,
-        });
-    }
-
-
-    let currentActivity =
-      null;
-
-
-    if (
-      currentActivityId &&
-      mongoose.Types.ObjectId.isValid(
-        currentActivityId
-      )
-    ) {
-      currentActivity =
-        await Activity.findById(
-          currentActivityId
-        );
-    }
-
-
     let anchorLatitude =
       null;
-
 
     let anchorLongitude =
       null;
 
-
-    let anchorSource =
+    let anchorActivity =
       null;
 
 
-    /*
-     * 1. Explicit "near X"
-     */
     if (
-      discoveryIntent.nearText
+      discoveryIntent.anchorMode ===
+        "last_activity" ||
+      discoveryIntent.anchorMode ===
+        "day_route"
     ) {
-      const resolvedNear =
-        await resolveDestination(
-          `${discoveryIntent.nearText}, ${trip.destination}`
+      const activitiesWithCoordinates =
+        nonMealActivities.filter(
+          (activity) =>
+            Number.isFinite(
+              Number(
+                activity
+                  .coordinates
+                  ?.latitude
+              )
+            ) &&
+            Number.isFinite(
+              Number(
+                activity
+                  .coordinates
+                  ?.longitude
+              )
+            )
         );
 
 
-      if (resolvedNear) {
+      if (
+        activitiesWithCoordinates
+          .length > 0
+      ) {
+        anchorActivity =
+          activitiesWithCoordinates[
+            activitiesWithCoordinates
+              .length - 1
+          ];
+
+
         anchorLatitude =
           Number(
-            resolvedNear.latitude
-          );
-
-        anchorLongitude =
-          Number(
-            resolvedNear.longitude
-          );
-
-        anchorSource =
-          "explicit_near_text";
-      }
-    }
-
-
-    /*
-     * 2. Current activity
-     */
-    if (
-      !Number.isFinite(
-        anchorLatitude
-      ) &&
-      currentActivity?.coordinates
-        ?.latitude != null &&
-      currentActivity?.coordinates
-        ?.longitude != null
-    ) {
-      anchorLatitude =
-        Number(
-          currentActivity
-            .coordinates
-            .latitude
-        );
-
-      anchorLongitude =
-        Number(
-          currentActivity
-            .coordinates
-            .longitude
-        );
-
-      anchorSource =
-        "current_activity";
-    }
-
-
-    /*
-     * 3. Last activity in day
-     */
-    if (
-      !Number.isFinite(
-        anchorLatitude
-      ) &&
-      day
-    ) {
-      const lastActivity =
-        await Activity.findOne({
-          itineraryId:
-            day._id,
-
-          "coordinates.latitude": {
-            $ne: null,
-          },
-
-          "coordinates.longitude": {
-            $ne: null,
-          },
-        }).sort({
-          startTime:
-            -1,
-        });
-
-
-      if (lastActivity) {
-        anchorLatitude =
-          Number(
-            lastActivity
+            anchorActivity
               .coordinates
               .latitude
           );
 
+
         anchorLongitude =
           Number(
-            lastActivity
+            anchorActivity
               .coordinates
               .longitude
           );
-
-        anchorSource =
-          "last_activity";
       }
     }
 
 
     /*
-     * 4. Destination fallback
+     * Fallback to destination center. This is also what fires when
+     * there is no itinerary day at all yet (targetItinerary is null),
+     * since nonMealActivities will be empty in that case too.
      */
     if (
       !Number.isFinite(
@@ -2725,61 +2996,31 @@ export const copilotTripAction = async (req, res) => {
         anchorLongitude
       )
     ) {
-      const locations =
-        await resolveAndPersistTripLocations(
-          trip
+      const resolved =
+        await resolveDestination(
+          trip.destination
         );
+
+
+      if (!resolved) {
+        return res.status(400).json({
+          success: false,
+          message:
+            "Could not resolve discovery location.",
+        });
+      }
+
 
       anchorLatitude =
         Number(
-          locations.destination.latitude
+          resolved.latitude
         );
 
       anchorLongitude =
         Number(
-          locations.destination.longitude
+          resolved.longitude
         );
-
-      anchorSource =
-        "destination";
     }
-
-
-    /*
-     * =========================================================
-     * Nearby discovery
-     * =========================================================
-     */
-
-    const placeType =
-      discoveryIntent.placeType ||
-      "restaurant";
-
-
-    const radius =
-      Math.max(
-        300,
-        Math.min(
-          Number(
-            discoveryIntent.radiusMeters
-          ) ||
-          3000,
-          10000
-        )
-      );
-
-
-    const requestedLimit =
-      Math.max(
-        1,
-        Math.min(
-          Number(
-            discoveryIntent.limit
-          ) ||
-          8,
-          20
-        )
-      );
 
 
     const nearbyPlaces =
@@ -2790,151 +3031,50 @@ export const copilotTripAction = async (req, res) => {
         longitude:
           anchorLongitude,
 
-        placeType,
+        placeType:
+          discoveryIntent.placeType,
 
-        radius,
-
-        limit:
-          Math.max(
-            requestedLimit * 3,
-            12
+        radius:
+          Math.round(
+            discoveryIntent.radiusKm *
+            1000
           ),
+
+        limit: 12,
       });
 
 
     /*
-     * =========================================================
-     * Exclude already-used itinerary places
-     * =========================================================
+     * Exclude places already present
+     * in this day.
      */
-
-    const usedActivities =
-      await Activity.aggregate([
-        {
-          $lookup: {
-            from:
-              "itineraries",
-
-            localField:
-              "itineraryId",
-
-            foreignField:
-              "_id",
-
-            as:
-              "itinerary",
-          },
-        },
-
-        {
-          $unwind:
-            "$itinerary",
-        },
-
-        {
-          $match: {
-            "itinerary.tripId":
-              trip._id,
-          },
-        },
-
-        {
-          $project: {
-            title:
-              1,
-
-            normalizedTitle:
-              1,
-          },
-        },
-      ]);
-
-
-    const usedTitles =
+    const existingNames =
       new Set(
-        usedActivities.map(
+        existingActivities.map(
           (activity) =>
-            normalizeTitle(
-              activity.normalizedTitle ||
-              activity.title
-            )
+            activity.title
+              .toLowerCase()
+              .trim()
         )
       );
 
 
-    const unseenPlaces =
-      nearbyPlaces.filter(
-        (place) =>
-          !usedTitles.has(
-            normalizeTitle(
+    const suggestions =
+      nearbyPlaces
+        .filter(
+          (place) =>
+            !existingNames.has(
               place.name
+                .toLowerCase()
+                .trim()
             )
-          )
-      );
-
-
-    /*
-     * =========================================================
-     * Budget-aware filtering
-     * =========================================================
-     */
-
-    let filteredPlaces =
-      unseenPlaces;
-
-
-    if (
-      discoveryIntent.budgetAware
-    ) {
-      const financeSummary =
-        await getTripFinanceSummary(
-          trip._id
-        );
-
-
-      const remainingBudget =
-        Number(
-          financeSummary
-            .remainingBudget ||
-          0
-        );
-
-
-      filteredPlaces =
-        filteredPlaces.filter(
-          (place) => {
-            const estimatedCost =
-              Number(
-                place.estimatedCost ??
-                estimateDiscoveryCost(
-                  placeType
-                )
-              );
-
-
-            return (
-              estimatedCost <=
-              remainingBudget
-            );
-          }
-        );
-    }
-
-
-    /*
-     * =========================================================
-     * Final recommendation shaping
-     * =========================================================
-     */
-
-    const recommendations =
-      filteredPlaces
-        .slice(
-          0,
-          requestedLimit
         )
+        .slice(0, 8)
         .map(
           (place) => ({
+            placeId:
+              place.place_id,
+
             name:
               place.name,
 
@@ -2953,73 +3093,76 @@ export const copilotTripAction = async (req, res) => {
             distanceKm:
               place.distanceKm,
 
+            placeType:
+              discoveryIntent.placeType,
+
+            website:
+              place.website,
+
+            phone:
+              place.phone,
+
             estimatedCost:
-              Number(
-                place.estimatedCost ??
-                estimateDiscoveryCost(
-                  placeType
-                )
+              estimateDiscoveryCost(
+                discoveryIntent.placeType
               ),
 
             estimatedDuration:
-              Number(
-                place.estimatedDuration ??
-                estimateDiscoveryDuration(
-                  placeType
-                )
+              estimateDiscoveryDuration(
+                discoveryIntent.placeType
               ),
-
-            rating:
-              Number(
-                place.rating ||
-                0
-              ),
-
-            placeType,
-
-            source:
-              place.source ||
-              "Geoapify",
-
-            website:
-              place.website ||
-              null,
-
-            phone:
-              place.phone ||
-              null,
           })
         );
 
 
     return res.status(200).json({
-      success:
-        true,
-
-      mode:
-        "discovery",
+      success: true,
 
       intent:
-        discoveryIntent,
+        isCombined ? "COMBINED" : "DISCOVER_NEARBY",
+
+      interpretedIntent:
+        intent,
+
+      targetDay:
+        safeTargetDay,
 
       anchor: {
+        mode:
+          discoveryIntent.anchorMode,
+
+        activityId:
+          anchorActivity
+            ?._id ||
+          null,
+
+        activityName:
+          anchorActivity
+            ?.title ||
+          null,
+
         latitude:
           anchorLatitude,
 
         longitude:
           anchorLongitude,
-
-        source:
-          anchorSource,
       },
 
-      recommendations,
+      suggestions,
 
-      message:
-        recommendations.length
-          ? `Found ${recommendations.length} nearby ${placeType} options.`
-          : `No suitable nearby ${placeType} options were found.`,
+      ...(isCombined
+        ? {
+            replan: {
+              action: "REPLAN_REQUIRED",
+              instruction:
+                intent.replan?.instruction || message,
+              message:
+                "Discovery suggestions are included above. The budget/pace changes in this message should also be sent to the replanning workflow.",
+            },
+          }
+        : {}),
     });
+
   } catch (error) {
     console.error(
       "Copilot Message Error:",
@@ -3028,120 +3171,91 @@ export const copilotTripAction = async (req, res) => {
 
 
     return res.status(500).json({
-      success:
-        false,
-
+      success: false,
       message:
-        "Trip Copilot failed to process the request.",
+        error.message ||
+        "Failed to process Copilot request.",
     });
   }
 };
 
-export const addCopilotSuggestion = async (req, res) => {
+export const addCopilotSuggestion = async (
+  req,
+  res
+) => {
   try {
-    const { id } =
-      req.params;
+    const { id } = req.params;
 
+    const {
+      targetDay,
+      suggestion,
+    } = req.body;
 
     const userId =
       getUserId(req);
 
 
-    const {
-      dayNumber,
-      place,
-    } =
-      req.body;
-
-
-    const normalizedDayNumber =
-      Number(
-        dayNumber
-      );
-
+    // -----------------------------
+    // 1. Validate request
+    // -----------------------------
+    const parsedTargetDay =
+      Number(targetDay);
 
     if (
-      !Number.isInteger(
-        normalizedDayNumber
-      ) ||
-      normalizedDayNumber < 1
+      !Number.isInteger(parsedTargetDay) ||
+      parsedTargetDay < 1
     ) {
       return res.status(400).json({
-        success:
-          false,
-
+        success: false,
         message:
-          "A valid dayNumber is required.",
+          "targetDay must be a positive integer.",
       });
     }
 
 
     if (
-      !place ||
-      typeof place !==
-        "object"
+      !suggestion ||
+      typeof suggestion !== "object"
     ) {
       return res.status(400).json({
-        success:
-          false,
-
+        success: false,
         message:
-          "A valid place is required.",
+          "A valid suggestion is required.",
       });
     }
-
-
-    const placeName =
-      String(
-        place.name ||
-        ""
-      ).trim();
 
 
     const latitude =
-      Number(
-        place.latitude
-      );
-
+      Number(suggestion.latitude);
 
     const longitude =
-      Number(
-        place.longitude
-      );
+      Number(suggestion.longitude);
 
 
     if (
-      !placeName ||
-      !Number.isFinite(
-        latitude
-      ) ||
-      !Number.isFinite(
-        longitude
-      )
+      !suggestion.name ||
+      !Number.isFinite(latitude) ||
+      !Number.isFinite(longitude)
     ) {
       return res.status(400).json({
-        success:
-          false,
-
+        success: false,
         message:
-          "Place name and valid coordinates are required.",
+          "Suggestion must include name and valid coordinates.",
       });
     }
 
 
+    // -----------------------------
+    // 2. Load trip + authorize
+    // -----------------------------
     const trip =
-      await Trip.findById(
-        id
-      );
-
+      await Trip.findById(id);
 
     if (!trip) {
       return res.status(404).json({
-        success:
-          false,
-
+        success: false,
         message:
-          "Trip not found",
+          "Trip not found.",
       });
     }
 
@@ -3152,281 +3266,489 @@ export const addCopilotSuggestion = async (req, res) => {
         userId
       );
 
-
     if (!hasAccess) {
       return res.status(403).json({
-        success:
-          false,
-
+        success: false,
         message:
-          "You are not authorized to modify this trip",
+          "You are not authorized to modify this trip.",
       });
     }
 
 
-    const day =
+    // -----------------------------
+    // 3. Find (or create) target itinerary day
+    // -----------------------------
+    let itinerary =
       await Itinerary.findOne({
-        tripId:
-          trip._id,
-
-        dayNumber:
-          normalizedDayNumber,
+        tripId: trip._id,
+        dayNumber: parsedTargetDay,
       });
 
 
-    if (!day) {
-      return res.status(404).json({
-        success:
-          false,
+    // Create empty itinerary day on demand
+    if (!itinerary) {
+      const dayDate =
+        new Date(trip.startDate);
 
-        message:
-          "Itinerary day not found",
-      });
-    }
-
-
-    const normalizedPlaceTitle =
-      normalizeTitle(
-        placeName
+      dayDate.setDate(
+        dayDate.getDate() +
+        (parsedTargetDay - 1)
       );
 
+      itinerary =
+        await Itinerary.create({
+          tripId:
+            trip._id,
 
-    const existingActivities =
-      await Activity.find({
-        itineraryId:
-          day._id,
-      }).sort({
-        startTime:
-          1,
-      });
+          dayNumber:
+            parsedTargetDay,
 
+          date:
+            dayDate,
+        });
+    }
+
+
+    // -----------------------------
+    // 4. Prevent duplicates (fast path — actual guarantee is the unique
+    //    index in Activity.js + the 11000 catch around create() below)
+    // -----------------------------
+    const normalizedTitle =
+      normalizeTitle(suggestion.name);
 
     const duplicate =
-      existingActivities.find(
-        (activity) =>
-          normalizeTitle(
-            activity.normalizedTitle ||
-            activity.title
-          ) ===
-          normalizedPlaceTitle
-      );
+      await Activity.findOne({
+        itineraryId: itinerary._id,
+        normalizedTitle,
+      });
 
 
     if (duplicate) {
       return res.status(409).json({
-        success:
-          false,
-
+        success: false,
         message:
           "This place already exists in the selected day.",
       });
     }
 
 
-    const duration =
-      Math.max(
-        15,
-        Math.min(
-          Number(
-            place.estimatedDuration ??
-            place.estimated_duration ??
-            60
-          ),
-          480
+    // -----------------------------
+    // 5. Load current timeline
+    // -----------------------------
+    const activities =
+      await Activity.find({
+        itineraryId: itinerary._id,
+      });
+
+
+    const scheduledActivities =
+      activities
+        .filter(
+          (activity) =>
+            timeToMinutes(
+              activity.endTime
+            ) !== null
         )
-      );
-
-const rawEstimatedCost =
-  Number(
-    place.estimatedCost ??
-    place.average_cost ??
-    0
-  );
-
-const estimatedCost =
-  Number.isFinite(rawEstimatedCost)
-    ? Math.max(0, rawEstimatedCost)
-    : 0;
-    
-
-    const explicitStart =
-      timeToMinutes(
-        place.startTime
-      );
+        .sort(
+          (a, b) =>
+            timeToMinutes(a.endTime) -
+            timeToMinutes(b.endTime)
+        );
 
 
-    let startMinutes =
-      explicitStart;
+    const lastActivity =
+      scheduledActivities.length > 0
+        ? scheduledActivities[
+            scheduledActivities.length - 1
+          ]
+        : null;
 
 
-    if (
-      startMinutes === null
-    ) {
-      let latestEnd =
-        9 * 60;
+    // -----------------------------
+    // 6. Calculate insertion time
+    // -----------------------------
+    let travelMinutes = 0;
+
+    let distanceKm = null;
+
+    let startMinutes;
 
 
-      for (
-        const activity of
-        existingActivities
+    if (lastActivity) {
+      startMinutes =
+        timeToMinutes(
+          lastActivity.endTime
+        );
+
+
+      const lastLat =
+        Number(
+          lastActivity.coordinates
+            ?.latitude
+        );
+
+      const lastLon =
+        Number(
+          lastActivity.coordinates
+            ?.longitude
+        );
+
+
+      if (
+        Number.isFinite(lastLat) &&
+        Number.isFinite(lastLon)
       ) {
-        const activityStart =
-          timeToMinutes(
-            activity.startTime
+        distanceKm =
+          calculateDistanceKm(
+            lastLat,
+            lastLon,
+            latitude,
+            longitude
           );
 
 
-        if (
-          activityStart === null
-        ) {
-          continue;
-        }
-
-
-        const activityDuration =
-          Math.max(
-            0,
-            Number(
-              activity.estimatedDuration ||
-              60
-            )
+        travelMinutes =
+          estimateTravelMinutes(
+            distanceKm
           );
 
 
-        latestEnd =
-          Math.max(
-            latestEnd,
-            activityStart +
-            activityDuration
-          );
+        startMinutes +=
+          travelMinutes;
       }
 
-
+    } else {
+      // Empty day fallback
       startMinutes =
-        latestEnd +
-        15;
+        9 * 60;
     }
 
 
-    if (
-      startMinutes +
-      duration >
-      DAY_END_MINUTES
-    ) {
-      return res.status(409).json({
-        success:
-          false,
-
+    // Reject rather than wrap: startMinutes past midnight is invalid.
+    if (startMinutes >= DAY_END_MINUTES) {
+      return res.status(422).json({
+        success: false,
         message:
-          "This activity does not fit within the selected day.",
+          "There is no time left in this day to fit another activity. Try a different day or remove an existing activity first.",
       });
     }
 
 
-    const specificCategory =
-      getMostSpecificCategory(
-        Array.isArray(
-          place.categories
-        )
-          ? place.categories
-          : []
+    // -----------------------------
+    // 7. Calculate duration/end time
+    // -----------------------------
+    const rawDuration =
+      Number(
+        suggestion.estimatedDuration
       );
 
 
-    const friendlyCategory =
-      specificCategory
-        ? specificCategory
-            .split(".")
-            .pop()
-            .replaceAll(
-              "_",
-              " "
+    const duration =
+      Number.isFinite(rawDuration)
+        ? Math.max(
+            15,
+            Math.min(
+              rawDuration,
+              240
             )
-        : place.placeType ||
-          "attraction";
+          )
+        : 60;
 
 
-    const activity =
-      await Activity.create({
-        itineraryId:
-          day._id,
+    const endMinutes =
+      startMinutes + duration;
 
-        title:
-          placeName,
-
-        normalizedTitle:
-          normalizedPlaceTitle,
-
-        category:
-          friendlyCategory,
-
-        location:
-          place.formatted ||
-          trip.destination,
-
-        coordinates: {
-          latitude,
-          longitude,
-        },
-
-        description:
-          place.description ||
-          `Added by Trip Copilot. Category: ${
-            specificCategory
-              ? specificCategory.replace(
-                  /\./g,
-                  " > "
-                )
-              : friendlyCategory
-          }.`,
-
-        startTime:
-          minutesToTime(
-            startMinutes
-          ),
-
-        estimatedCost,
-
-        estimatedDuration:
-          duration,
-
-        rating:
-          Number(
-            place.rating ||
-            0
-          ),
-
-        source:
-          place.source ||
-          "Trip Copilot",
-
-        notes:
-          "Added from Trip Copilot recommendation",
+    // Reject instead of clipping to 1440: minutesToTime(1440) wraps to
+    // "00:00", which would put the end time before the start time on
+    // the same day and leave estimatedDuration inconsistent with the
+    // actual scheduled window.
+    if (endMinutes >= DAY_END_MINUTES) {
+      return res.status(422).json({
+        success: false,
+        message:
+          "This activity would run past midnight. Try a different day, an earlier start, or remove an existing activity to free up time.",
       });
+    }
 
 
+    // -----------------------------
+    // 8. Persist activity
+    // -----------------------------
+    let newActivity;
+
+    try {
+      newActivity =
+        await Activity.create({
+          itineraryId:
+            itinerary._id,
+
+          title:
+            suggestion.name.trim(),
+
+          normalizedTitle,
+
+          description:
+            `Added from TripMitra AI nearby discovery.`,
+
+          location:
+            suggestion.formatted || "",
+
+          coordinates: {
+            latitude,
+            longitude,
+          },
+
+          category:
+            suggestion.placeType ||
+            "food",
+
+          startTime:
+            minutesToTime(
+              startMinutes
+            ),
+
+          endTime:
+            minutesToTime(
+              endMinutes
+            ),
+
+          estimatedCost:
+            Math.max(
+              0,
+              Number(
+                suggestion.estimatedCost
+              ) || 0
+            ),
+
+          estimatedDuration:
+            duration,
+
+          rating:
+            Math.max(
+              0,
+              Math.min(
+                5,
+                Number(
+                  suggestion.rating
+                ) || 0
+              )
+            ),
+
+          source:
+            "Geoapify",
+
+          notes:
+            distanceKm !== null
+              ? `Approximately ${distanceKm.toFixed(
+                  2
+                )} km from the previous stop; estimated travel ${travelMinutes} min.`
+              : "Added through TripMitra AI Copilot.",
+        });
+    } catch (createError) {
+      if (createError?.code === 11000) {
+        return res.status(409).json({
+          success: false,
+          message:
+            "This place already exists in the selected day.",
+        });
+      }
+      throw createError;
+    }
+
+
+    // -----------------------------
+    // 9. Return insertion metadata
+    // -----------------------------
     return res.status(201).json({
-      success:
-        true,
+      success: true,
 
       message:
-        `${placeName} added to Day ${normalizedDayNumber}.`,
+        `${newActivity.title} added to Day ${parsedTargetDay}.`,
 
-      activity,
+      activity:
+        newActivity,
+
+      insertion: {
+        mode:
+          "append_after_last_activity",
+
+        previousActivityId:
+          lastActivity?._id ||
+          null,
+
+        previousActivityTitle:
+          lastActivity?.title ||
+          null,
+
+        distanceKm:
+          distanceKm !== null
+            ? Number(
+                distanceKm.toFixed(2)
+              )
+            : null,
+
+        estimatedTravelMinutes:
+          travelMinutes,
+
+        startTime:
+          newActivity.startTime,
+
+        endTime:
+          newActivity.endTime,
+      },
     });
+
   } catch (error) {
     console.error(
       "Add Copilot Suggestion Error:",
       error
     );
 
+    return res.status(500).json({
+      success: false,
+      message:
+        error.message ||
+        "Failed to add suggestion to itinerary.",
+    });
+  }
+};
+
+export const getTripItinerary = async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    const userId =
+      getUserId(req);
+
+    const trip =
+      await Trip.findById(id);
+
+    if (!trip) {
+      return res.status(404).json({
+        success: false,
+        message: "Trip not found",
+      });
+    }
+
+    const hasAccess =
+      await userCanAccessTrip(
+        trip,
+        userId
+      );
+
+    if (!hasAccess) {
+      return res.status(403).json({
+        success: false,
+        message:
+          "You are not authorized to view this itinerary",
+      });
+    }
+
+    const days =
+      await Itinerary.find({
+        tripId: trip._id,
+      })
+        .sort({
+          dayNumber: 1,
+        })
+        .lean();
+
+    const itineraryIds =
+      days.map(
+        (day) => day._id
+      );
+
+    const activities =
+      itineraryIds.length > 0
+        ? await Activity.find({
+            itineraryId: {
+              $in: itineraryIds,
+            },
+          })
+            .sort({
+              startTime: 1,
+            })
+            .lean()
+        : [];
+
+    const activitiesByDay =
+      new Map();
+
+    for (
+      const activity
+      of activities
+    ) {
+      const key =
+        activity.itineraryId
+          .toString();
+
+      if (
+        !activitiesByDay.has(key)
+      ) {
+        activitiesByDay.set(
+          key,
+          []
+        );
+      }
+
+      activitiesByDay
+        .get(key)
+        .push(activity);
+    }
+
+    const formattedDays =
+      days.map((day) => ({
+        ...day,
+
+        activities:
+          activitiesByDay.get(
+            day._id.toString()
+          ) || [],
+      }));
+
+    return res.status(200).json({
+      success: true,
+
+      trip: {
+        _id: trip._id,
+        title: trip.title,
+        origin: trip.origin,
+        destination:
+          trip.destination,
+        startDate:
+          trip.startDate,
+        endDate:
+          trip.endDate,
+        tripType:
+          trip.tripType,
+        budget:
+          trip.budget,
+        travelStyle:
+          trip.travelStyle,
+        aiGenerated:
+          trip.aiGenerated,
+        plannerVersion:
+          trip.plannerVersion,
+        tripSummary:
+          trip.tripSummary,
+        aiScore:
+          trip.aiScore,
+      },
+
+      days:
+        formattedDays,
+    });
+
+  } catch (error) {
+    console.error(
+      "Get Trip Itinerary Error:",
+      error
+    );
 
     return res.status(500).json({
-      success:
-        false,
-
+      success: false,
       message:
-        "Failed to add Copilot suggestion.",
+        "Failed to fetch trip itinerary",
     });
   }
 };
