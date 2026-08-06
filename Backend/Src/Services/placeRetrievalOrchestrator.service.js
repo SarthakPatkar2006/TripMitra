@@ -7,7 +7,7 @@ import {
   setCachedPlaces,
 } from "./placeCache.service.js";
 
-
+import { fetchFoursquarePlaces } from "./foursquare.service.js";
 /*
  * =========================================================
  * TripMitra Place Retrieval Orchestrator
@@ -17,11 +17,17 @@ import {
  *
  * Redis Cache
  *      ↓ MISS
- * Geoapify Places API
+ * Foursquare
+ *      ↓
+ * Enough Places?
+ *      ↓
+ * YES ------------------> Normalize
+ *
+ * NO
+ *      ↓
+ * Geoapify
  *      ↓
  * Normalize
- *      ↓
- * Validate
  *      ↓
  * Deduplicate
  *      ↓
@@ -30,10 +36,9 @@ import {
  * Return candidate pool
  *
  * Important:
- * - No Foursquare dependency
- * - No Foursquare fallback
- * - No Foursquare credits
- * - Geoapify remains the broad POI retrieval provider
+ * - Foursquare is the primary POI retrieval provider
+ * - Geoapify is used as a fallback when Foursquare returns
+ *   too few results or fails
  * - Ranking/filtering remains downstream
  */
 
@@ -374,6 +379,236 @@ function normalizeGeoapifyPlace(
 
 /*
  * =========================================================
+ * Foursquare Normalization
+ * =========================================================
+ *
+ * Maps Foursquare Places API records into the same stable
+ * internal contract produced by normalizeGeoapifyPlace().
+ *
+ * This protects downstream:
+ * - deduplicate.service.js
+ * - plannerFilter.service.js
+ * - ranking.service.js
+ * - Python optimizer
+ * - recommendation pagination
+ */
+function normalizeFoursquarePlace(
+  place,
+  tripType
+) {
+  if (
+    !place ||
+    typeof place !== "object"
+  ) {
+    return null;
+  }
+
+
+  const name =
+    getSafePlaceName(place);
+
+
+  if (!name) {
+    return null;
+  }
+
+
+ const latitude =
+  normalizeNumber(
+    place.latitude ??
+    place.geocodes?.main?.latitude
+  );
+
+const longitude =
+  normalizeNumber(
+    place.longitude ??
+    place.geocodes?.main?.longitude
+  );
+
+
+  if (
+    latitude === null ||
+    longitude === null
+  ) {
+    return null;
+  }
+
+
+  /*
+   * Geographic sanity checks.
+   */
+  if (
+    latitude < -90 ||
+    latitude > 90 ||
+    longitude < -180 ||
+    longitude > 180
+  ) {
+    return null;
+  }
+
+
+  const categories =
+    normalizeStringArray(
+      Array.isArray(place.categories)
+        ? place.categories.map(
+            (c) => c?.name
+          )
+        : []
+    );
+
+
+  const category =
+    categories[0] ||
+    normalizeString(
+      tripType
+    ) ||
+    "attraction";
+
+
+  const formatted =
+    normalizeString(
+      place.location
+        ?.formatted_address
+    );
+
+
+  const rating =
+    normalizeNumber(
+      place.rating
+    );
+
+
+  const placeId =
+    normalizeString(
+      place.fsq_place_id
+    ) ||
+    normalizeString(
+      place.fsq_id
+    ) ||
+    null;
+
+
+  return {
+    /*
+     * Stable identity
+     */
+    place_id:
+      placeId,
+
+    /*
+     * Core POI fields
+     */
+    name,
+
+    formatted,
+
+    address:
+      formatted,
+
+    latitude,
+
+    longitude,
+
+    /*
+     * Category contract
+     */
+    category,
+
+    categories,
+
+    tripType:
+      normalizeString(
+        tripType
+      ) || null,
+
+    /*
+     * Optional quality metadata
+     *
+     * Foursquare doesn't return these fields directly,
+     * so default to neutral values for downstream ranking.
+     */
+    rating:
+      rating !== null
+        ? rating
+        : 0,
+
+    average_cost:
+      0,
+
+    estimated_duration:
+      60,
+
+    popularity:
+      0,
+
+    score:
+      0,
+
+    /*
+     * Knowledge metadata
+     *
+     * Not provided by Foursquare.
+     */
+    wikidata:
+      null,
+
+    wikipedia:
+      null,
+
+    has_wiki_link:
+      false,
+
+    /*
+     * Contact metadata
+     */
+    website:
+      normalizeString(
+        place.website
+      ) || null,
+
+    phone:
+      normalizeString(
+        place.tel
+      ) || null,
+
+    opening_hours:
+      place.hours ??
+      null,
+
+    /*
+     * Provider metadata
+     */
+    source:
+      "Foursquare",
+
+    provider:
+      "foursquare",
+
+    /*
+     * Preserve geometry-equivalent data for any future
+     * route-engine logic.
+     */
+    geometry: {
+  coordinates: [
+    place.longitude ??
+      place.geocodes?.main?.longitude,
+
+    place.latitude ??
+      place.geocodes?.main?.latitude,
+  ],
+},
+
+    /*
+     * Foursquare payloads don't carry a datasource field.
+     */
+    datasource:
+      null,
+  };
+}
+
+
+/*
+ * =========================================================
  * Deduplication Helpers
  * =========================================================
  */
@@ -659,13 +894,14 @@ function mergeDuplicatePlaces(
       null,
 
     /*
-     * Never allow provider/source drift.
+     * Preserve whichever provider contributed the
+     * primary (highest quality) record.
      */
     source:
-      "Geoapify",
+      primary.source,
 
     provider:
-      "geoapify",
+      primary.provider,
   };
 }
 
@@ -707,7 +943,7 @@ function deduplicateGeoapifyPlaces(
 
     /*
      * First preference:
-     * stable Geoapify place_id.
+     * stable provider place_id.
      */
     if (
       placeId &&
@@ -920,15 +1156,24 @@ export async function fetchHybridCandidatePlaces({
        *
        * This protects against old malformed payloads
        * already stored before this orchestrator version.
+       *
+       * Cached places may already be normalized (they carry
+       * a `provider` field); re-run them through the
+       * matching normalizer just in case of legacy payloads.
        */
       const normalizedCachedPlaces =
         cachedResult.places
           .map(
             (place) =>
-              normalizeGeoapifyPlace(
-                place,
-                normalizedTripType
-              )
+              place?.provider === "foursquare"
+                ? normalizeFoursquarePlace(
+                    place,
+                    normalizedTripType
+                  )
+                : normalizeGeoapifyPlace(
+                    place,
+                    normalizedTripType
+                  )
           )
           .filter(Boolean);
 
@@ -951,11 +1196,13 @@ export async function fetchHybridCandidatePlaces({
           success: true,
 
           strategy:
-            "geoapify_cached",
+            cachedResult.strategy ||
+            "cached",
 
-          providersUsed: [
-            "geoapify",
-          ],
+          providersUsed:
+            cachedResult.providersUsed || [
+              "geoapify",
+            ],
 
           fallbackUsed:
             false,
@@ -989,7 +1236,7 @@ export async function fetchHybridCandidatePlaces({
 
 
       console.warn(
-        "Place retrieval: cached payload contained no valid places; fetching fresh Geoapify data"
+        "Place retrieval: cached payload contained no valid places; fetching fresh data"
       );
     }
 
@@ -1006,78 +1253,146 @@ export async function fetchHybridCandidatePlaces({
 
   /*
    * -------------------------------------------------------
-   * 4. Geoapify retrieval
+   * 4. Foursquare retrieval (primary), Geoapify (fallback)
    * -------------------------------------------------------
    */
-  let rawGeoapifyPlaces = [];
+  let rawPlaces = [];
+  let provider = "foursquare";
 
 
   try {
-    const response =
-      await fetchCandidatePlaces({
+    rawPlaces =
+      await fetchFoursquarePlaces({
         latitude:
           normalizedLatitude,
 
         longitude:
           normalizedLongitude,
 
-        tripType:
-          normalizedTripType,
-
         radius:
           normalizedRadius,
+
+        tripType:
+          normalizedTripType,
       });
 
 
-    rawGeoapifyPlaces =
-      Array.isArray(response)
-        ? response
+    rawPlaces =
+      Array.isArray(rawPlaces)
+        ? rawPlaces
         : [];
 
-  } catch (geoapifyError) {
-    console.error(
-      "Place retrieval: Geoapify failed:",
-      geoapifyError.response?.data ||
-      geoapifyError.message
+
+    if (rawPlaces.length < 5) {
+      console.log(
+        "Place retrieval: Foursquare returned insufficient results. Falling back to Geoapify..."
+      );
+
+
+      provider = "geoapify";
+
+
+      const geoapifyResponse =
+        await fetchCandidatePlaces({
+          latitude:
+            normalizedLatitude,
+
+          longitude:
+            normalizedLongitude,
+
+          radius:
+            normalizedRadius,
+
+          tripType:
+            normalizedTripType,
+        });
+
+
+      rawPlaces =
+        Array.isArray(geoapifyResponse)
+          ? geoapifyResponse
+          : [];
+    }
+
+  } catch (foursquareError) {
+    console.warn(
+      "Place retrieval: Foursquare failed. Falling back to Geoapify:",
+      foursquareError.response?.data ||
+      foursquareError.message
     );
 
 
-    return {
-      success: false,
+    provider = "geoapify";
 
-      strategy:
-        "geoapify_failed",
 
-      providersUsed: [
-        "geoapify",
-      ],
+    try {
+      const geoapifyResponse =
+        await fetchCandidatePlaces({
+          latitude:
+            normalizedLatitude,
 
-      fallbackUsed:
-        false,
+          longitude:
+            normalizedLongitude,
 
-      places: [],
+          radius:
+            normalizedRadius,
 
-      diagnostics: {
-        cacheHit:
-          false,
+          tripType:
+            normalizedTripType,
+        });
 
-        rawGeoapifyCount:
-          0,
 
-        normalizedCount:
-          0,
+      rawPlaces =
+        Array.isArray(geoapifyResponse)
+          ? geoapifyResponse
+          : [];
 
-        finalUniqueCount:
-          0,
+    } catch (geoapifyError) {
+      console.error(
+        "Place retrieval: Geoapify fallback also failed:",
+        geoapifyError.response?.data ||
+        geoapifyError.message
+      );
 
-        error:
-          geoapifyError.message,
-      },
 
-      cache: {
-        hit: false,
-      },
-    };
+      return {
+        success: false,
+
+        strategy:
+          "all_providers_failed",
+
+        providersUsed: [
+          "foursquare",
+          "geoapify",
+        ],
+
+        fallbackUsed:
+          true,
+
+        places: [],
+
+        diagnostics: {
+          cacheHit:
+            false,
+
+          rawGeoapifyCount:
+            0,
+
+          normalizedCount:
+            0,
+
+          finalUniqueCount:
+            0,
+
+          error:
+            geoapifyError.message,
+        },
+
+        cache: {
+          hit: false,
+        },
+      };
+    }
   }
 
 
@@ -1087,15 +1402,25 @@ export async function fetchHybridCandidatePlaces({
    * -------------------------------------------------------
    */
   const normalizedPlaces =
-    rawGeoapifyPlaces
-      .map(
-        (place) =>
-          normalizeGeoapifyPlace(
-            place,
-            normalizedTripType
+    provider === "foursquare"
+      ? rawPlaces
+          .map(
+            (place) =>
+              normalizeFoursquarePlace(
+                place,
+                normalizedTripType
+              )
           )
-      )
-      .filter(Boolean);
+          .filter(Boolean)
+      : rawPlaces
+          .map(
+            (place) =>
+              normalizeGeoapifyPlace(
+                place,
+                normalizedTripType
+              )
+          )
+          .filter(Boolean);
 
 
   /*
@@ -1110,7 +1435,7 @@ export async function fetchHybridCandidatePlaces({
 
 
   console.log(
-    `Place retrieval: Geoapify -> raw=${rawGeoapifyPlaces.length}, normalized=${normalizedPlaces.length}, unique=${uniquePlaces.length}`
+    `Place retrieval: ${provider} -> raw=${rawPlaces.length}, normalized=${normalizedPlaces.length}, unique=${uniquePlaces.length}`
   );
 
 
@@ -1126,14 +1451,14 @@ export async function fetchHybridCandidatePlaces({
       success: false,
 
       strategy:
-        "geoapify_empty",
+        `${provider}_empty`,
 
       providersUsed: [
-        "geoapify",
+        provider,
       ],
 
       fallbackUsed:
-        false,
+        provider === "geoapify",
 
       places: [],
 
@@ -1142,7 +1467,7 @@ export async function fetchHybridCandidatePlaces({
           false,
 
         rawGeoapifyCount:
-          rawGeoapifyPlaces.length,
+          rawPlaces.length,
 
         normalizedCount:
           normalizedPlaces.length,
@@ -1167,14 +1492,16 @@ export async function fetchHybridCandidatePlaces({
     success: true,
 
     strategy:
-      "geoapify_primary",
+      provider === "foursquare"
+        ? "foursquare_primary"
+        : "geoapify_fallback",
 
     providersUsed: [
-      "geoapify",
+      provider,
     ],
 
     fallbackUsed:
-      false,
+      provider === "geoapify",
 
     places:
       uniquePlaces,
@@ -1184,7 +1511,7 @@ export async function fetchHybridCandidatePlaces({
         false,
 
       rawGeoapifyCount:
-        rawGeoapifyPlaces.length,
+        rawPlaces.length,
 
       normalizedCount:
         normalizedPlaces.length,
@@ -1214,7 +1541,7 @@ export async function fetchHybridCandidatePlaces({
 
 
     console.log(
-      `Place retrieval: cached ${uniquePlaces.length} Geoapify places`
+      `Place retrieval: cached ${uniquePlaces.length} ${provider} places`
     );
 
   } catch (cacheError) {
@@ -1231,7 +1558,7 @@ export async function fetchHybridCandidatePlaces({
    * -------------------------------------------------------
    */
   console.log(
-    `Place retrieval complete: geoapify_primary -> ${uniquePlaces.length} places`
+    `Place retrieval complete: ${result.strategy} -> ${uniquePlaces.length} places`
   );
 
 

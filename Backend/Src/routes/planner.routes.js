@@ -8,6 +8,7 @@ import {
   replanTripDay,
   handleCopilotMessage,
   addCopilotSuggestion,
+
 } from "../Controllers/planner.controller.js";
 
 import {
@@ -51,7 +52,11 @@ router.post(
   protect,
   addCopilotSuggestion
 );
-
+// router.post(
+//   "/:id/optimize-selected-places",
+//   protect,
+//   optimizeSelectedPlaces
+// );
 router.get(
   "/:id",
   protect,
