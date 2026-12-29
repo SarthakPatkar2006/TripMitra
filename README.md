@@ -95,7 +95,7 @@ flowchart LR
 
 **Provider clarity:** TripMitra uses Geoapify's matrix and routing services with its own nearest-neighbor + 2-opt ordering. It does not currently call Geoapify's Route Planner API. Route ordering is heuristic; it does not guarantee a global optimum.
 
-More detail: [System design](Docs/System-Design.md) · [Route optimization](Docs/Itinerary-Optimization.md) · [Deployment](Docs/Deployment.md) · [Project interview guide](Docs/Project-Interview-Guide.md)
+More detail: [System design](Docs/System-Design.md) · [Route optimization](Docs/Itinerary-Optimization.md) · [Deployment](Docs/Deployment.md)
 
 ## Technology
 
