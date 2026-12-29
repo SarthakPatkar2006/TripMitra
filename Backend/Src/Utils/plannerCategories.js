@@ -166,6 +166,17 @@ export const TRIP_TYPE_CATEGORIES = {
     "leisure.park",
     "catering.cafe",
     "tourism.attraction.viewpoint"
+  ],
+
+  mix: [
+    "tourism.attraction",
+    "tourism.sights",
+    "leisure.park",
+    "natural",
+    "entertainment.museum",
+    "religion.place_of_worship",
+    "catering.restaurant",
+    "catering.cafe"
   ]
 
 };

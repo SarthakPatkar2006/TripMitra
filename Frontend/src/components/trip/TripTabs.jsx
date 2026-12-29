@@ -1,53 +1,19 @@
-import "./TripTabs.css";
+import { LayoutGrid, Route, Users, Wallet } from "lucide-react";
 
-export default function TripTabs({
-  activeTab,
-  setActiveTab
-}) {
-  const tabs = [
-    {
-      key: "overview",
-      label: "Overview"
-    },
-    {
-      key: "members",
-      label: "Members"
-    },
-    {
-      key: "planner",
-      label: "Planner"
-    },
-    {
-      key: "recommendations",
-      label: "Recommendations"
-    },
-    {
-      key: "expenses",
-      label: "Expenses"
-    },
-    {
-      key: "notes",
-      label: "Notes"
-    }
-  ];
+const tabs = [
+  { key: "overview", label: "Overview", icon: LayoutGrid },
+  { key: "planner", label: "Route", icon: Route },
+  { key: "members", label: "Members", icon: Users },
+  { key: "expenses", label: "Expenses", icon: Wallet },
+];
 
-  return (
-    <div className="trip-tabs">
-      {tabs.map((tab) => (
-        <button
-          key={tab.key}
-          className={`trip-tab-btn ${
-            activeTab === tab.key
-              ? "active"
-              : ""
-          }`}
-          onClick={() =>
-            setActiveTab(tab.key)
-          }
-        >
-          {tab.label}
-        </button>
-      ))}
-    </div>
-  );
+export default function TripTabs({ activeTab, setActiveTab }) {
+  return <nav className="td-tabs" aria-label="Trip sections">
+    {tabs.map(({ key, label, icon: Icon }) => (
+      <button key={key} type="button" className={activeTab === key ? "is-active" : ""}
+        aria-current={activeTab === key ? "page" : undefined} onClick={() => setActiveTab(key)}>
+        <Icon size={18} /> {label}
+      </button>
+    ))}
+  </nav>;
 }

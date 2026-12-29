@@ -1,5 +1,5 @@
 import React, { useRef, useEffect } from 'react';
-import { MapContainer, TileLayer, Marker, Popup, Polyline, useMap } from 'react-leaflet';
+import { MapContainer, TileLayer, Marker, Popup, GeoJSON, useMap } from 'react-leaflet';
 import 'leaflet/dist/leaflet.css';
 import L from 'leaflet';
 import './TripMap.css';
@@ -21,7 +21,7 @@ const DAY_PALETTE = [
 ];
 
 const parseCoordinates = (locationString) => {
-  if (!locationString?.startsWith('GPS:')) return null;
+  if (typeof locationString !== 'string' || !locationString.startsWith('GPS:')) return null;
   const parts = locationString.replace('GPS: ', '').split(',');
   if (parts.length === 2) return [parseFloat(parts[0]), parseFloat(parts[1])];
   return null;
@@ -57,7 +57,6 @@ const TripMap = ({ days }) => {
     );
   }
 
-  let totalCost = 0;
   let totalStops = 0;
   const allCoords = [];
   const routes = [];
@@ -66,19 +65,28 @@ const TripMap = ({ days }) => {
     const palette = DAY_PALETTE[i % DAY_PALETTE.length];
     const points = [];
 
-    day.activities.forEach((activity, j) => {
-      const coords = parseCoordinates(activity.location);
+    (day.activities || []).forEach((activity, j) => {
+      const latitude = activity.coordinates?.latitude;
+      const longitude = activity.coordinates?.longitude;
+      const coords = latitude != null && longitude != null && Number.isFinite(Number(latitude)) && Number.isFinite(Number(longitude))
+        ? [Number(latitude), Number(longitude)] : parseCoordinates(activity.location);
       if (!coords) return;
       points.push({ coords, activity, dayNumber: day.dayNumber, stopIndex: j + 1 });
       allCoords.push(coords);
-      totalCost += Number(activity.costEstimate ?? 0);
       totalStops++;
     });
 
-    if (points.length) routes.push({ palette, points, dayNumber: day.dayNumber });
+    const startLocation = day.startLocation;
+    const startCoords = startLocation?.latitude != null && startLocation?.longitude != null
+      ? [Number(startLocation.latitude), Number(startLocation.longitude)] : null;
+    if (startCoords && startCoords.every(Number.isFinite)) allCoords.push(startCoords);
+    if (points.length) routes.push({ palette, points, dayNumber: day.dayNumber, startCoords, geometry: day.routeGeometry });
   });
 
-  const center = allCoords[0] ?? [20.5937, 78.9629];
+  if (!allCoords.length) {
+    return <div className="td-map-empty"><p>Map locations are unavailable for these stops.</p></div>;
+  }
+  const center = allCoords[0];
 
   return (
     <div className="trip-map-wrap">
@@ -99,28 +107,13 @@ const TripMap = ({ days }) => {
               <p className="trip-map-title__sub">{days.length} days · {totalStops} stops</p>
             </div>
           </div>
-          <div className="trip-map-actions">
-            <button className="trip-map-btn">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M3 6h18M3 12h18M3 18h18"/>
-              </svg>
-              Layers
-            </button>
-            <button className="trip-map-btn">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/>
-              </svg>
-              Expand
-            </button>
-          </div>
+
         </div>
 
         {/* ── Map ── */}
         <div className="trip-map-frame">
           <MapContainer center={center} zoom={12} style={{ height: '100%', width: '100%' }}
-            zoomControl={false}>
+            zoomControl={true}>
             <TileLayer
               url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
               attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
@@ -129,13 +122,14 @@ const TripMap = ({ days }) => {
 
             {routes.map((route, ri) => (
               <React.Fragment key={ri}>
-                <Polyline
-                  positions={route.points.map(p => p.coords)}
-                  color={route.palette.stroke}
-                  weight={4}
-                  opacity={0.85}
-                  dashArray={ri > 0 ? '8 5' : undefined}
-                />
+                {route.geometry && <GeoJSON
+                  key={`${route.dayNumber}-${JSON.stringify(route.geometry)}`}
+                  data={{ type: 'Feature', properties: {}, geometry: route.geometry }}
+                  style={{ color: route.palette.stroke, weight: 4, opacity: 0.85 }}
+                />}
+                {route.startCoords && <Marker position={route.startCoords} icon={createPinIcon(route.palette.stroke, 'S')}>
+                  <Popup>Day {route.dayNumber} start: {days.find((day) => day.dayNumber === route.dayNumber)?.startLocation?.address || 'Destination center'}</Popup>
+                </Marker>}
                 {route.points.map((point, pi) => (
                   <Marker
                     key={pi}
@@ -148,11 +142,6 @@ const TripMap = ({ days }) => {
                         Day {point.dayNumber}
                       </div>
                       <p className="trip-popup__title">{point.activity.title}</p>
-                      {point.activity.costEstimate != null && (
-                        <p className="trip-popup__cost">
-                          ₹{Number(point.activity.costEstimate).toLocaleString('en-IN')}
-                        </p>
-                      )}
                     </Popup>
                   </Marker>
                 ))}
@@ -178,10 +167,8 @@ const TripMap = ({ days }) => {
               <span className="trip-map-stat__lbl">Stops</span>
             </div>
             <div className="trip-map-stat">
-              <span className="trip-map-stat__val">
-                ₹{totalCost.toLocaleString('en-IN')}
-              </span>
-              <span className="trip-map-stat__lbl">Est. cost</span>
+              <span className="trip-map-stat__val">{days.length}</span>
+              <span className="trip-map-stat__lbl">Days</span>
             </div>
             <div className="trip-map-stat">
               <span className="trip-map-stat__val">{days.length}</span>

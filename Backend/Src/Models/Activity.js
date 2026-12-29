@@ -47,7 +47,18 @@ const activitySchema = new mongoose.Schema(
       default: "",
     },
 
-    estimatedCost: {
+    routeOrder: {
+      type: Number,
+      default: null,
+    },
+
+    legDistanceKm: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+
+    legTravelMinutes: {
       type: Number,
       default: 0,
       min: 0,
@@ -72,7 +83,7 @@ const activitySchema = new mongoose.Schema(
 
     source: {
       type: String,
-      enum: ["Geoapify", "User"],
+      enum: ["Geoapify", "TripMitra", "User"],
       default: "Geoapify",
     },
 

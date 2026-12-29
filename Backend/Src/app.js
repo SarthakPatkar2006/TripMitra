@@ -9,10 +9,8 @@ import expenseRoutes from "./routes/expense.routes.js";
 import notificationRoutes from "./routes/notification.routes.js";
 import itineraryRoutes from './routes/itinerary.routes.js';
 import tripMemberRoutes from "./routes/tripMember.routes.js";
-import recommendationRoutes from "./routes/recommendation.routes.js";
 import financeRoutes from "./routes/finance.routes.js";
 import tripRoutes from "./routes/trip.routes.js";
-import walletRoutes from "./routes/wallet.routes.js";
 
 
 
@@ -43,9 +41,7 @@ app.use("/api/", expenseRoutes);
 app.use("/api/notifications", notificationRoutes);
 app.use("/api/itineraries",itineraryRoutes);
 app.use("/api/trip-members",tripMemberRoutes);
-app.use("/api/recommendations",recommendationRoutes);
 app.use("/api",financeRoutes);
-app.use("/api",walletRoutes);
 app.use((err, req, res, next) => {
   console.error(err);
   res.status(500).json({

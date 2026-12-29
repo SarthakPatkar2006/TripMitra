@@ -214,13 +214,6 @@ function normalizeGeoapifyPlace(
     );
 
 
-  const averageCost =
-    normalizeNumber(
-      place.average_cost ??
-      place.averageCost ??
-      place.estimatedCost
-    );
-
 
   const estimatedDuration =
     normalizeNumber(
@@ -290,11 +283,6 @@ function normalizeGeoapifyPlace(
     rating:
       rating !== null
         ? rating
-        : 0,
-
-    average_cost:
-      averageCost !== null
-        ? averageCost
         : 0,
 
     estimated_duration:
@@ -531,9 +519,6 @@ const longitude =
       rating !== null
         ? rating
         : 0,
-
-    average_cost:
-      0,
 
     estimated_duration:
       60,
@@ -1253,148 +1238,35 @@ export async function fetchHybridCandidatePlaces({
 
   /*
    * -------------------------------------------------------
-   * 4. Foursquare retrieval (primary), Geoapify (fallback)
+   * 4. Geoapify retrieval (primary), Foursquare (fallback)
    * -------------------------------------------------------
    */
   let rawPlaces = [];
-  let provider = "foursquare";
-
+  let provider = "geoapify";
+  const search = {
+    latitude: normalizedLatitude,
+    longitude: normalizedLongitude,
+    radius: normalizedRadius,
+    tripType: normalizedTripType,
+  };
 
   try {
-    rawPlaces =
-      await fetchFoursquarePlaces({
-        latitude:
-          normalizedLatitude,
-
-        longitude:
-          normalizedLongitude,
-
-        radius:
-          normalizedRadius,
-
-        tripType:
-          normalizedTripType,
-      });
-
-
-    rawPlaces =
-      Array.isArray(rawPlaces)
-        ? rawPlaces
-        : [];
-
-
-    if (rawPlaces.length < 5) {
-      console.log(
-        "Place retrieval: Foursquare returned insufficient results. Falling back to Geoapify..."
-      );
-
-
-      provider = "geoapify";
-
-
-      const geoapifyResponse =
-        await fetchCandidatePlaces({
-          latitude:
-            normalizedLatitude,
-
-          longitude:
-            normalizedLongitude,
-
-          radius:
-            normalizedRadius,
-
-          tripType:
-            normalizedTripType,
-        });
-
-
-      rawPlaces =
-        Array.isArray(geoapifyResponse)
-          ? geoapifyResponse
-          : [];
-    }
-
-  } catch (foursquareError) {
-    console.warn(
-      "Place retrieval: Foursquare failed. Falling back to Geoapify:",
-      foursquareError.response?.data ||
-      foursquareError.message
-    );
-
-
-    provider = "geoapify";
-
-
-    try {
-      const geoapifyResponse =
-        await fetchCandidatePlaces({
-          latitude:
-            normalizedLatitude,
-
-          longitude:
-            normalizedLongitude,
-
-          radius:
-            normalizedRadius,
-
-          tripType:
-            normalizedTripType,
-        });
-
-
-      rawPlaces =
-        Array.isArray(geoapifyResponse)
-          ? geoapifyResponse
-          : [];
-
-    } catch (geoapifyError) {
-      console.error(
-        "Place retrieval: Geoapify fallback also failed:",
-        geoapifyError.response?.data ||
-        geoapifyError.message
-      );
-
-
-      return {
-        success: false,
-
-        strategy:
-          "all_providers_failed",
-
-        providersUsed: [
-          "foursquare",
-          "geoapify",
-        ],
-
-        fallbackUsed:
-          true,
-
-        places: [],
-
-        diagnostics: {
-          cacheHit:
-            false,
-
-          rawGeoapifyCount:
-            0,
-
-          normalizedCount:
-            0,
-
-          finalUniqueCount:
-            0,
-
-          error:
-            geoapifyError.message,
-        },
-
-        cache: {
-          hit: false,
-        },
-      };
-    }
+    rawPlaces = await fetchCandidatePlaces(search);
+    if (!Array.isArray(rawPlaces)) rawPlaces = [];
+  } catch (error) {
+    console.warn("Geoapify retrieval failed:", error.message);
   }
 
+  if (!rawPlaces.length) {
+    provider = "foursquare";
+    try {
+      rawPlaces = await fetchFoursquarePlaces(search);
+      if (!Array.isArray(rawPlaces)) rawPlaces = [];
+    } catch (error) {
+      console.warn("Foursquare retrieval failed:", error.message);
+      rawPlaces = [];
+    }
+  }
 
   /*
    * -------------------------------------------------------

@@ -9,37 +9,25 @@ import {
 
 import {
   getFinanceSummary,
-  getBudgetPrediction,
   getCategories,
   getTimeline,
-  getSettlements,
 } from "../../../api/financeApi";
-import TripWallet from "./TripWallet";
 import ExpenseSummaryCards from "./ExpenseSummaryCards";
 import BudgetOverviewCard from "./BudgetOverviewCard";
-import BudgetPrediction from "./BudgetPrediction";
 import ExpenseCategoryChart from "./ExpenseCategoryChart";
 import ExpenseTimeline from "./ExpenseTimeline";
 import ExpenseList from "./ExpenseList";
 import ExpenseModal from "./ExpenseModal";
 import TripSettlements from "./TripSettlements";
+import TripAccount from "./TripAccount";
 import ExpenseSkeleton from "./ExpenseSkeleton";
 
 import "./TripExpenses.css";
 
-// ✅ Cleaned up: removed the duplicate "expenses" entry and the stray
-// unwired "overview" id. Tab order now matches the required sequence:
-// Overview -> My Wallet -> Expenses -> Settlements. The "dashboard" id is
-// kept as-is (unchanged functionality) but relabeled "Overview" to match
-// the required tab order/naming without touching its render block below.
 const TABS = [
   {
     id: "dashboard",
     label: "Overview",
-  },
-  {
-    id: "wallet",
-    label: "My Wallet",
   },
   {
     id: "expenses",
@@ -48,6 +36,10 @@ const TABS = [
   {
     id: "settlements",
     label: "Settlements",
+  },
+  {
+    id: "account",
+    label: "Account",
   },
 ];
 
@@ -60,14 +52,12 @@ export default function TripExpenses({
 
   const [loading, setLoading] =
     useState(true);
+  const [loadError, setLoadError] = useState("");
 
   const [expenses, setExpenses] =
     useState([]);
 
   const [summary, setSummary] =
-    useState(null);
-
-  const [prediction, setPrediction] =
     useState(null);
 
   const [categories, setCategories] =
@@ -81,23 +71,25 @@ export default function TripExpenses({
 
   const [editingExpense, setEditingExpense] =
     useState(null);
+  const [deleteExpenseId, setDeleteExpenseId] = useState(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
 
   const fetchData =
     useCallback(async () => {
       try {
         setLoading(true);
+        setLoadError("");
 
         const [
           expenseRes,
           summaryRes,
-          predictionRes,
           categoryRes,
           timelineRes,
         ] =
           await Promise.all([
             getExpenses(tripId),
             getFinanceSummary(tripId),
-            getBudgetPrediction(tripId),
             getCategories(tripId),
             getTimeline(tripId),
           ]);
@@ -110,10 +102,6 @@ export default function TripExpenses({
           summaryRes.data.summary
         );
 
-        setPrediction(
-          predictionRes.data.prediction
-        );
-
         setCategories(
           categoryRes.data.categories ||
             []
@@ -124,7 +112,8 @@ export default function TripExpenses({
             []
         );
       } catch (err) {
-        console.error(err);
+        console.error("Expense dashboard load failed:", err);
+        setLoadError(err.response?.data?.message || "Could not load shared expenses. Check that you have joined this trip and try again.");
       } finally {
         setLoading(false);
       }
@@ -146,19 +135,19 @@ export default function TripExpenses({
     setShowModal(true);
   };
 
-  const handleDeleteExpense =
-    async (id) => {
-      if (
-        !window.confirm(
-          "Delete this expense?"
-        )
-      )
-        return;
+  const handleDeleteExpense = (id) => { setDeleteError(""); setDeleteExpenseId(id); };
 
-      await deleteExpense(id);
-
-      fetchData();
-    };
+  const confirmDeleteExpense = async () => {
+    if (!deleteExpenseId || deleteBusy) return;
+    setDeleteBusy(true);
+    try {
+      await deleteExpense(deleteExpenseId);
+      setDeleteExpenseId(null);
+      await fetchData();
+    } catch (error) {
+      setDeleteError(error.response?.data?.message || "Could not delete this expense.");
+    } finally { setDeleteBusy(false); }
+  };
 
   if (loading) {
     return <ExpenseSkeleton />;
@@ -178,8 +167,7 @@ export default function TripExpenses({
           </h1>
 
           <p>
-            Manage expenses, monitor
-            budgets and settle trip
+            Record shared spending and settle trip
             balances.
           </p>
 
@@ -197,6 +185,8 @@ export default function TripExpenses({
       </div>
 
       {/* Tabs */}
+
+      {loadError && <div className="expense-load-error" role="alert"><span>{loadError}</span><button type="button" onClick={fetchData}>Retry</button></div>}
 
       <div className="expense-tabs">
 
@@ -262,12 +252,6 @@ export default function TripExpenses({
               }
             />
 
-            <BudgetPrediction
-              prediction={
-                prediction
-              }
-            />
-
           </div>
 
           <div className="dashboard-grid">
@@ -287,15 +271,6 @@ export default function TripExpenses({
           </div>
 
         </>
-      )}
-
-      {/* My Wallet */}
-
-      {activeTab ===
-        "wallet" && (
-        <TripWallet
-          tripId={tripId}
-        />
       )}
 
       {/* Expenses */}
@@ -325,6 +300,8 @@ export default function TripExpenses({
         />
       )}
 
+      {activeTab === "account" && <TripAccount tripId={tripId} />}
+
       {/* Modal */}
 
       {showModal && (
@@ -340,6 +317,15 @@ export default function TripExpenses({
           onSuccess={fetchData}
         />
       )}
+
+      {deleteExpenseId && <div className="expense-confirm-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !deleteBusy) setDeleteExpenseId(null); }}>
+        <section className="expense-confirm" role="alertdialog" aria-modal="true" aria-labelledby="expense-confirm-title">
+          <h2 id="expense-confirm-title">Delete this expense?</h2>
+          <p>It will be removed from the shared trip total and settlement balances.</p>
+          {deleteError && <p className="expense-confirm-error" role="alert">{deleteError}</p>}
+          <div><button type="button" disabled={deleteBusy} onClick={() => setDeleteExpenseId(null)}>Keep expense</button><button type="button" className="danger" disabled={deleteBusy} onClick={confirmDeleteExpense}>{deleteBusy ? "Deleting…" : "Delete expense"}</button></div>
+        </section>
+      </div>}
 
     </div>
   );

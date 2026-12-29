@@ -1,0 +1,8 @@
+node_modules
+.env
+.env.*
+.git
+*.log
+coverage
+test
+trip_engine

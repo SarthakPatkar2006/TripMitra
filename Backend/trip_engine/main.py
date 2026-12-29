@@ -4,6 +4,18 @@ from pydantic import BaseModel, Field
 from typing import List, Optional, Tuple, Dict, Any
 import math
 import os
+import asyncio
+from pathlib import Path
+from datetime import date
+from dotenv import load_dotenv
+from advanced_planner import (
+    geoapify_matrix, geoapify_route_geometry,
+    improve_across_days, route_quality,
+)
+
+# Local uvicorn runs load the backend's existing .env. In Docker, Compose
+# injects environment variables directly and this file is absent.
+load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
 
 try:
     import httpx
@@ -30,7 +42,7 @@ AVG_SPEED_KMH = 25.0
 EPS = 1e-9
 
 ROAD_MATRIX_ENABLED = (
-    os.getenv("ROAD_MATRIX_ENABLED", "true")
+    os.getenv("ROAD_MATRIX_ENABLED", "false")
     .lower()
     == "true"
 )
@@ -53,13 +65,14 @@ ROAD_MATRIX_TIMEOUT_SECONDS = float(
 # ============================================================
 
 class UserPreferences(BaseModel):
-    max_budget: float = 0.0
     interests: List[str] = Field(
         default_factory=list
     )
 
 
 class Attraction(BaseModel):
+    stop_id: Optional[str] = None
+    must_visit: bool = True
     name: str
 
     category: Optional[str] = None
@@ -67,7 +80,6 @@ class Attraction(BaseModel):
         default_factory=list
     )
 
-    average_cost: float = 0.0
     estimated_duration: int = 60
 
     rating: float = 0.0
@@ -83,6 +95,7 @@ class Attraction(BaseModel):
 
     opening_time: Optional[str] = None
     closing_time: Optional[str] = None
+    opening_hours_by_weekday: Optional[Dict[int, List[List[str]]]] = None
 
 
 class TripRequest(BaseModel):
@@ -92,6 +105,15 @@ class TripRequest(BaseModel):
 
     start_latitude: float
     start_longitude: float
+    destination_latitude: Optional[float] = None
+    destination_longitude: Optional[float] = None
+    hotel_latitude: Optional[float] = None
+    hotel_longitude: Optional[float] = None
+    hotel_address: Optional[str] = None
+    local_mode: str = "drive"
+    static_pune_demo: bool = False
+    traveler_count: int = Field(default=1, ge=1, le=100)
+    trip_start_date: Optional[date] = None
 
     total_days: int = Field(
         ge=1,
@@ -105,6 +127,15 @@ class TripRequest(BaseModel):
 
     day_start_time: str = "09:00"
     day_end_time: str = "20:00"
+
+
+class ReorderDayRequest(BaseModel):
+    start_latitude: float = Field(ge=-90, le=90)
+    start_longitude: float = Field(ge=-180, le=180)
+    start_label: str = "Day starting address"
+    stops: List[Attraction] = Field(min_length=1, max_length=40)
+    local_mode: str = "drive"
+    static_pune_demo: bool = False
 
 
 # ============================================================
@@ -185,9 +216,6 @@ def attraction_to_dict(
         "category": attraction.category,
         "categories": attraction.categories,
 
-        "average_cost":
-            attraction.average_cost,
-
         "estimated_duration":
             attraction.estimated_duration,
 
@@ -213,7 +241,6 @@ def attraction_to_dict(
         "closing_time":
             attraction.closing_time,
     }
-
 
 # ============================================================
 # 3. WEIGHTED GRAPH / TRAVEL MATRIX
@@ -432,43 +459,52 @@ async def build_travel_matrix(
     attractions: List[Attraction],
     start_latitude: float,
     start_longitude: float,
+    mode: str = "drive",
+    static_pune_demo: bool = False,
 ):
-    osrm_result = await build_osrm_matrix(
-        attractions,
-        start_latitude,
-        start_longitude,
-    )
-
-    if osrm_result is not None:
-        distance_matrix, time_matrix = (
-            osrm_result
+    mode = mode if mode in ("drive", "walk", "bicycle") else "drive"
+    points = [(start_latitude, start_longitude)] + [
+        (float(a["latitude"]), float(a["longitude"])) if isinstance(a, dict)
+        else (float(a.latitude), float(a.longitude))
+        for a in attractions
+    ]
+    if static_pune_demo:
+        # Stable demo estimates for the curated Pune catalog. These are not
+        # Geoapify road distances, and are labeled as estimates in the response.
+        road_factor = {"drive": 1.28, "walk": 1.12, "bicycle": 1.18}[mode]
+        speed_kmh = {"drive": 22.0, "walk": 4.5, "bicycle": 14.0}[mode]
+        distances = [[0.0] * len(points) for _ in points]
+        durations = [[0.0] * len(points) for _ in points]
+        for i, (lat_a, lon_a) in enumerate(points):
+            for j, (lat_b, lon_b) in enumerate(points):
+                if i == j:
+                    continue
+                estimate_km = haversine_distance(lat_a, lon_a, lat_b, lon_b) * road_factor
+                distances[i][j] = estimate_km
+                durations[i][j] = estimate_km / speed_kmh * 60.0
+        return distances, durations, {
+            "provider": "static_pune_demo",
+            "fallbackUsed": False,
+            "mode": mode,
+            "status": "static_estimate",
+            "distanceBasis": "straight_line_scaled_estimate",
+            "liveTraffic": False,
+        }
+    key = os.getenv("GEOAPIFY_API_KEY", "")
+    try:
+        geo_result, geo_status = await asyncio.wait_for(
+            geoapify_matrix(points, key, mode, int(os.getenv("GEOAPIFY_MATRIX_MAX_CELLS", "2500"))),
+            timeout=15.0,
         )
-
-        return (
-            distance_matrix,
-            time_matrix,
-            {
-                "provider": "osrm",
-                "fallbackUsed": False,
-            },
-        )
-
-    distance_matrix, time_matrix = (
-        build_haversine_matrix(
-            attractions,
-            start_latitude,
-            start_longitude,
-        )
-    )
-
-    return (
-        distance_matrix,
-        time_matrix,
-        {
-            "provider": "haversine",
-            "fallbackUsed": True,
-        },
-    )
+    except asyncio.TimeoutError:
+        geo_result, geo_status = None, "timeout"
+    if geo_result is None:
+        if geo_status == "unreachable":
+            raise HTTPException(status_code=422, detail="Geoapify could not connect all selected locations. Check the selected places or travel mode.")
+        if geo_status == "not_configured":
+            raise HTTPException(status_code=503, detail="Geoapify routing is not configured. Add GEOAPIFY_API_KEY and try again.")
+        raise HTTPException(status_code=503, detail=f"Geoapify road-distance data is unavailable ({geo_status}). No approximate itinerary was created.")
+    return *geo_result, {"provider": "geoapify", "fallbackUsed": False, "mode": mode, "status": geo_status}
 
 
 # ============================================================
@@ -583,482 +619,35 @@ def estimated_day_load(
     )
 
 
-def capacity_aware_partition(
-    attractions: List[Attraction],
-    total_days: int,
-    daily_time_limit: int,
-    day_start_minute: int,
-    day_end_minute: int,
-) -> List[List[int]]:
-    """
-    Geography-first capacitated partitioning with
-    minimum-load rebalancing.
-
-    Phase 1:
-      - farthest-first geographic seeds
-      - medoid-based geographic assignment
-      - soft duration-capacity penalty
-
-    Phase 2:
-      - detect underfilled days
-      - move the lowest-cost POI from donor days
-      - preserve approximate capacity
-      - penalize geographic damage
-
-    This keeps geographic compactness as the primary objective
-    while avoiding 4/1/2/4-style day-load imbalance.
-    """
-
+def capacity_aware_partition(attractions, total_days, daily_time_limit,
+                             day_start_minute, day_end_minute, distance_matrix=None):
+    """Seed geographic groups; daily capacity is a constraint, not a count target."""
     if total_days <= 0:
         return []
-
-    if not attractions:
-        return [[] for _ in range(total_days)]
-
     n = len(attractions)
-    active_days = min(total_days, n)
-
-    day_window = max(
-        1,
-        day_end_minute - day_start_minute,
-    )
-
-    capacity = max(
-        1,
-        min(
-            daily_time_limit,
-            day_window,
-        ),
-    )
-
-    durations = [
-        max(1, int(a.estimated_duration))
-        for a in attractions
-    ]
-
-    def geo_distance(i: int, j: int) -> float:
-        return haversine_distance(
-            attractions[i].latitude,
-            attractions[i].longitude,
-            attractions[j].latitude,
-            attractions[j].longitude,
-        )
-
-    def cluster_medoid(cluster: List[int]) -> int:
-        if not cluster:
-            raise ValueError(
-                "Cannot compute medoid of empty cluster."
-            )
-
-        if len(cluster) == 1:
-            return cluster[0]
-
-        return min(
-            cluster,
-            key=lambda candidate: sum(
-                geo_distance(candidate, other)
-                for other in cluster
-                if other != candidate
-            ),
-        )
-
-    # --------------------------------------------------------
-    # Phase 1A: farthest-first geographic seeding
-    # --------------------------------------------------------
-    mean_lat = sum(
-        a.latitude for a in attractions
-    ) / n
-
-    mean_lon = sum(
-        a.longitude for a in attractions
-    ) / n
-
-    first_seed = min(
-        range(n),
-        key=lambda i: haversine_distance(
-            attractions[i].latitude,
-            attractions[i].longitude,
-            mean_lat,
-            mean_lon,
-        ),
-    )
-
-    seeds = [first_seed]
-
-    while len(seeds) < active_days:
-        next_seed = max(
-            (
-                i
-                for i in range(n)
-                if i not in seeds
-            ),
-            key=lambda i: min(
-                geo_distance(i, seed)
-                for seed in seeds
-            ),
-        )
-
-        seeds.append(next_seed)
-
-    clusters = [
-        [seed]
-        for seed in seeds
-    ]
-
-    loads = [
-        durations[seed]
-        for seed in seeds
-    ]
-
-    unassigned = [
-        i
-        for i in range(n)
-        if i not in seeds
-    ]
-
-    # Remote POIs are harder to place, so assign them first.
-    unassigned.sort(
-        key=lambda i: min(
-            geo_distance(i, seed)
-            for seed in seeds
-        ),
-        reverse=True,
-    )
-
-    # --------------------------------------------------------
-    # Phase 1B: geography-first capacitated assignment
-    # --------------------------------------------------------
-    for idx in unassigned:
-        best_day = None
-        best_score = float("inf")
-
-        for day_idx, cluster in enumerate(clusters):
-            medoid = cluster_medoid(cluster)
-
-            geographic_cost = geo_distance(
-                idx,
-                medoid,
-            )
-
-            projected_load = (
-                loads[day_idx]
-                + durations[idx]
-            )
-
-            overload = max(
-                0,
-                projected_load - capacity,
-            )
-
-            overload_ratio = (
-                overload / capacity
-            )
-
-            load_ratio = (
-                projected_load / capacity
-            )
-
-            score = (
-                geographic_cost
-                + 35.0 * overload_ratio
-                + 2.0 * load_ratio
-            )
-
-            if score < best_score:
-                best_score = score
-                best_day = day_idx
-
-        clusters[best_day].append(idx)
-        loads[best_day] += durations[idx]
-
-    # --------------------------------------------------------
-    # Phase 1C: limited geographic relocation refinement
-    # --------------------------------------------------------
-    changed = True
-    passes = 0
-    max_passes = 2
-
-    while changed and passes < max_passes:
-        changed = False
-        passes += 1
-
-        for source_day in range(active_days):
-            if len(clusters[source_day]) <= 1:
-                continue
-
-            for idx in clusters[source_day][:]:
-                source_without = [
-                    x
-                    for x in clusters[source_day]
-                    if x != idx
-                ]
-
-                if not source_without:
-                    continue
-
-                source_medoid = cluster_medoid(
-                    source_without
-                )
-
-                current_cost = geo_distance(
-                    idx,
-                    source_medoid,
-                )
-
-                best_target = None
-                best_gain = 0.0
-
-                for target_day in range(active_days):
-                    if target_day == source_day:
-                        continue
-
-                    target_medoid = cluster_medoid(
-                        clusters[target_day]
-                    )
-
-                    target_cost = geo_distance(
-                        idx,
-                        target_medoid,
-                    )
-
-                    projected_target_load = (
-                        loads[target_day]
-                        + durations[idx]
-                    )
-
-                    overload = max(
-                        0,
-                        projected_target_load
-                        - capacity,
-                    )
-
-                    overload_penalty = (
-                        35.0
-                        * overload
-                        / capacity
-                    )
-
-                    gain = (
-                        current_cost
-                        - target_cost
-                        - overload_penalty
-                    )
-
-                    if gain > best_gain + EPS:
-                        best_gain = gain
-                        best_target = target_day
-
-                if best_target is not None:
-                    clusters[source_day].remove(idx)
-                    clusters[best_target].append(idx)
-
-                    loads[source_day] -= durations[idx]
-                    loads[best_target] += durations[idx]
-
-                    changed = True
-                    break
-
-            if changed:
-                break
-
-    # --------------------------------------------------------
-    # Phase 2: minimum-load rebalance
-    # --------------------------------------------------------
-    # Count-based target prevents single-POI days when enough
-    # POIs exist. Duration target prevents extremely empty days.
-    target_count = max(
-        1,
-        n // active_days,
-    )
-
-    min_count = max(
-        1,
-        target_count - 1,
-    )
-
-    average_duration_load = (
-        sum(durations) / active_days
-    )
-
-    min_duration_load = min(
-        capacity,
-        0.55 * average_duration_load,
-    )
-
-    def is_underfilled(day_idx: int) -> bool:
-        return (
-            len(clusters[day_idx]) < min_count
-            or loads[day_idx] < min_duration_load
-        )
-
-    max_rebalance_moves = n
-    moves = 0
-
-    while moves < max_rebalance_moves:
-        underfilled_days = [
-            day_idx
-            for day_idx in range(active_days)
-            if is_underfilled(day_idx)
-        ]
-
-        if not underfilled_days:
-            break
-
-        # Most underfilled day first.
-        target_day = min(
-            underfilled_days,
-            key=lambda day_idx: (
-                len(clusters[day_idx]),
-                loads[day_idx],
-            ),
-        )
-
-        target_medoid = cluster_medoid(
-            clusters[target_day]
-        )
-
-        best_move = None
-        best_move_score = float("inf")
-
-        for source_day in range(active_days):
-            if source_day == target_day:
-                continue
-
-            # Never empty a donor day.
-            if len(clusters[source_day]) <= 1:
-                continue
-
-            # Prefer donors that are above the useful minimum.
-            donor_can_spare_by_count = (
-                len(clusters[source_day]) > min_count
-            )
-
-            donor_can_spare_by_load = (
-                loads[source_day]
-                - min(durations[idx] for idx in clusters[source_day])
-                >= 0.70 * min_duration_load
-            )
-
-            if not (
-                donor_can_spare_by_count
-                or donor_can_spare_by_load
-            ):
-                continue
-
-            for idx in clusters[source_day]:
-                projected_target_load = (
-                    loads[target_day]
-                    + durations[idx]
-                )
-
-                # Do not create severe overload merely to
-                # improve count balance.
-                if projected_target_load > 1.15 * capacity:
-                    continue
-
-                source_without = [
-                    x
-                    for x in clusters[source_day]
-                    if x != idx
-                ]
-
-                if not source_without:
-                    continue
-
-                old_source_medoid = cluster_medoid(
-                    clusters[source_day]
-                )
-
-                new_source_medoid = cluster_medoid(
-                    source_without
-                )
-
-                # Geographic cost of placing POI into target.
-                target_cost = geo_distance(
-                    idx,
-                    target_medoid,
-                )
-
-                # Approximate damage/benefit to donor compactness.
-                old_source_cost = sum(
-                    geo_distance(
-                        member,
-                        old_source_medoid,
-                    )
-                    for member in clusters[source_day]
-                )
-
-                new_source_cost = sum(
-                    geo_distance(
-                        member,
-                        new_source_medoid,
-                    )
-                    for member in source_without
-                )
-
-                donor_compactness_change = (
-                    new_source_cost
-                    - old_source_cost
-                )
-
-                projected_overload = max(
-                    0,
-                    projected_target_load - capacity,
-                )
-
-                overload_penalty = (
-                    40.0
-                    * projected_overload
-                    / capacity
-                )
-
-                # Secondary balance reward:
-                # moving from a larger donor to an underfilled
-                # target should beat a slightly shorter but
-                # structurally worse move.
-                count_balance_reward = max(
-                    0,
-                    len(clusters[source_day])
-                    - len(clusters[target_day])
-                    - 1,
-                )
-
-                move_score = (
-                    target_cost
-                    + max(
-                        0.0,
-                        donor_compactness_change,
-                    )
-                    + overload_penalty
-                    - 2.5 * count_balance_reward
-                )
-
-                if move_score < best_move_score:
-                    best_move_score = move_score
-                    best_move = (
-                        source_day,
-                        target_day,
-                        idx,
-                    )
-
-        if best_move is None:
-            break
-
-        source_day, target_day, idx = best_move
-
-        clusters[source_day].remove(idx)
-        clusters[target_day].append(idx)
-
-        loads[source_day] -= durations[idx]
-        loads[target_day] += durations[idx]
-
-        moves += 1
-
-    # Preserve the exact requested number of days.
-    while len(clusters) < total_days:
-        clusters.append([])
-
-    return clusters
+    if not n:
+        return [[] for _ in range(total_days)]
+    active = min(n, total_days)
+    def distance(i, j):
+        if distance_matrix is not None:
+            return (distance_matrix[i + 1][j + 1] + distance_matrix[j + 1][i + 1]) / 2
+        return haversine_distance(attractions[i].latitude, attractions[i].longitude,
+                                  attractions[j].latitude, attractions[j].longitude)
+    first = min(range(n), key=lambda i: (distance_matrix[0][i + 1] if distance_matrix else i, i))
+    seeds = [first]
+    while len(seeds) < active:
+        seeds.append(max((i for i in range(n) if i not in seeds),
+                         key=lambda i: (min(distance(i, x) for x in seeds), -i)))
+    groups = [[i] for i in seeds]
+    remaining = sorted((i for i in range(n) if i not in seeds),
+                       key=lambda i: (-min(distance(i, x) for x in seeds), i))
+    for i in remaining:
+        def cost(day):
+            group = groups[day]
+            return (sum(distance(i, j) for j in group) / len(group), day)
+        day = min(range(active), key=cost)
+        groups[day].append(i)
+    return groups + [[] for _ in range(total_days - active)]
 
 
 # ============================================================
@@ -1100,7 +689,7 @@ def nearest_neighbor_route(
     while unvisited:
         next_idx = min(
             unvisited,
-            key=lambda idx: time_matrix[current_node][idx + 1],
+            key=lambda idx: (time_matrix[current_node][idx + 1], idx),
         )
 
         route.append(next_idx)
@@ -1211,6 +800,8 @@ def simulate_route(
     daily_time_limit: int,
     day_end_minute: int,
     start_node: int = 0,
+    end_node: Optional[int] = None,
+    weekday: Optional[int] = None,
 ) -> Dict[str, Any]:
     current_time = float(day_start_minute)
     current_node = start_node
@@ -1230,7 +821,7 @@ def simulate_route(
         # Day 2+ uses start_node=-1. The first POI is treated
         # as the local day anchor, so it starts without fake
         # travel from the original trip origin.
-        if current_node == -1 and position == 0:
+        if current_node == -1:
             leg_distance = 0.0
             leg_travel = 0.0
         else:
@@ -1239,22 +830,30 @@ def simulate_route(
 
         arrival = current_time + leg_travel
 
-        opening = parse_hhmm(attraction.opening_time)
-        closing = parse_hhmm(attraction.closing_time)
-
-        start = arrival
-
-        if opening is not None and start < opening:
-            start = float(opening)
-
-        wait = max(0.0, start - arrival)
         duration = max(1, attraction.estimated_duration)
+        start = arrival
+        closing = parse_hhmm(attraction.closing_time)
+        windows = attraction.opening_hours_by_weekday
+        if windows is not None and weekday is not None and weekday in windows:
+            start = None
+            for window in sorted(windows[weekday]):
+                if len(window) != 2:
+                    continue
+                opens, closes = map(parse_hhmm, window)
+                if opens is not None and closes is not None and max(arrival, opens) + duration <= closes:
+                    start = max(arrival, opens)
+                    break
+            if start is None:
+                overflow_indices.append(idx)
+                continue
+            closing = None
+        else:
+            opening = parse_hhmm(attraction.opening_time)
+            if opening is not None:
+                start = max(start, opening)
+        wait = max(0.0, start - arrival)
         end = start + duration
-
-        violates_closing = (
-            closing is not None
-            and end > closing
-        )
+        violates_closing = closing is not None and end > closing
 
         violates_day_end = end > day_end_minute
 
@@ -1263,10 +862,10 @@ def simulate_route(
             > daily_time_limit
         )
 
+        return_minutes = time_matrix[node][end_node] if end_node is not None else 0
         if (
-            violates_closing
-            or violates_day_end
-            or violates_daily_limit
+            violates_closing or violates_day_end or violates_daily_limit
+            or end + return_minutes > min(day_end_minute, day_start_minute + daily_time_limit)
         ):
             overflow_indices.append(idx)
             # Failed POI does not advance time or location.
@@ -1290,6 +889,11 @@ def simulate_route(
 
         current_time = end
         current_node = node
+
+    if timeline and end_node is not None:
+        total_distance += distance_matrix[current_node][end_node]
+        total_travel += time_matrix[current_node][end_node]
+        current_time += time_matrix[current_node][end_node]
 
     return {
         "timeline": timeline,
@@ -1318,6 +922,8 @@ def is_route_feasible(
     daily_time_limit: int,
     day_end_minute: int,
     start_node: int = 0,
+    end_node: Optional[int] = None,
+    weekday: Optional[int] = None,
 ) -> bool:
     simulation = simulate_route(
         route,
@@ -1328,6 +934,8 @@ def is_route_feasible(
         daily_time_limit,
         day_end_minute,
         start_node,
+        end_node,
+        weekday,
     )
 
     return (
@@ -1401,6 +1009,9 @@ def repair_overflow(
     day_start_minute: int,
     daily_time_limit: int,
     day_end_minute: int,
+    separate_transfer: bool = False,
+    hotel_node: Optional[int] = None,
+    start_weekday: Optional[int] = None,
 ) -> Tuple[
     List[List[int]],
     List[int]
@@ -1417,7 +1028,7 @@ def repair_overflow(
         best_delta = float("inf")
 
         for day_idx, route in enumerate(repaired_routes):
-            route_start_node = get_day_start_node(day_idx)
+            route_start_node = get_day_start_node(day_idx, separate_transfer, hotel_node)
 
             for position in range(len(route) + 1):
                 candidate_route = (
@@ -1434,7 +1045,8 @@ def repair_overflow(
                     day_start_minute,
                     daily_time_limit,
                     day_end_minute,
-                    start_node=route_start_node,
+                    start_node=route_start_node, end_node=hotel_node,
+                    weekday=(start_weekday + day_idx) % 7 if start_weekday is not None else None,
                 ):
                     continue
 
@@ -1483,131 +1095,134 @@ def choose_cluster_medoid(
     )
 
 
-def get_day_start_node(
-    day_index: int,
-) -> int:
-    # Day 1: actual trip origin (matrix node 0).
-    # Day 2+: unanchored local day.
-    return 0 if day_index == 0 else -1
+def get_day_start_node(day_index: int, separate_transfer: bool = False, hotel_node: Optional[int] = None) -> int:
+    # Every sightseeing day uses the same configured local base: accommodation
+    # when present, otherwise the destination center. Intercity travel stays
+    # outside the day-wise sightseeing plan.
+    return 0
+
+
+def refine_geographic_clusters(clusters, attractions, distance_matrix, daily_limit):
+    """Improve geographic compactness while keeping daily load a soft preference."""
+    from functools import lru_cache
+
+    groups = [tuple(sorted(group)) for group in clusters if group]
+    n = len(attractions)
+    if not groups:
+        return clusters
+    @lru_cache(maxsize=16384)
+    def group_cost(group):
+        if not group:
+            return 0.0
+        return min(
+            sum((distance_matrix[i + 1][j + 1] + distance_matrix[j + 1][i + 1]) / 2
+                for j in group)
+            for i in group
+        )
+
+    # Bound local search work for unusually large selections.
+    if n <= 80:
+        for _ in range(8):
+            best_delta, best = -EPS, None
+            for a in range(len(groups)):
+                for b in range(a + 1, len(groups)):
+                    left, right = groups[a], groups[b]
+                    old = group_cost(left) + group_cost(right)
+
+                    def consider(new_left, new_right):
+                        nonlocal best_delta, best
+                        delta = group_cost(new_left) + group_cost(new_right) - old
+                        if delta < best_delta:
+                            best_delta, best = delta, (a, b, new_left, new_right)
+
+                    for i in left:
+                        if len(left) > 1:
+                            consider(tuple(x for x in left if x != i), tuple(sorted((*right, i))))
+                        for j in right:
+                            consider(tuple(sorted((*[x for x in left if x != i], j))),
+                                     tuple(sorted((*[x for x in right if x != j], i))))
+                    if len(right) > 1:
+                        for j in right:
+                            consider(tuple(sorted((*left, j))), tuple(x for x in right if x != j))
+            if best is None:
+                break
+            a, b, new_left, new_right = best
+            groups[a], groups[b] = new_left, new_right
+
+    # Later days have no known hotel location. Order groups by their medoids.
+    remaining, ordered, current_node = list(groups), [], 0
+    while remaining:
+        medoids = [
+            min(group, key=lambda i: (
+                sum(distance_matrix[i + 1][j + 1] + distance_matrix[j + 1][i + 1]
+                    for j in group), i
+            ))
+            for group in remaining
+        ]
+        index = min(range(len(remaining)), key=lambda k: (
+            distance_matrix[current_node][medoids[k] + 1], remaining[k]
+        ))
+        current_node = medoids[index] + 1
+        ordered.append(list(remaining.pop(index)))
+    return ordered + [[] for _ in range(len(clusters) - len(ordered))]
 
 
 def optimize_day_routes(
-    clusters: List[List[int]],
-    distance_matrix: List[List[float]],
-    time_matrix: List[List[float]],
-) -> Tuple[
-    List[List[int]],
-    List[Dict[str, Any]]
-]:
-    optimized_routes = []
-    diagnostics = []
-
+    clusters, distance_matrix, time_matrix, attractions,
+    day_start_minute, daily_limit, day_end_minute, separate_transfer=False, hotel_node=None, start_weekday=None
+):
+    """Try deterministic open paths, preferring feasible visits before distance."""
+    optimized_routes, diagnostics = [], []
     for day_idx, cluster in enumerate(clusters):
-        start_node = get_day_start_node(day_idx)
-
+        start_node = get_day_start_node(day_idx, separate_transfer, hotel_node)
         if not cluster:
             optimized_routes.append([])
-
             diagnostics.append({
-                "initialDistanceKm": 0.0,
-                "optimizedDistanceKm": 0.0,
-                "improvementKm": 0.0,
-                "improvementPercent": 0.0,
-                "startNode": start_node,
-                "startStrategy": (
-                    "trip-origin"
-                    if day_idx == 0
-                    else "cluster-medoid"
-                ),
+                "initialDistanceKm": 0.0, "optimizedDistanceKm": 0.0,
+                "improvementKm": 0.0, "improvementPercent": 0.0,
+                "startNode": start_node, "startStrategy": "hotel" if hotel_node is not None else ("trip-origin" if start_node == 0 else "local-start"),
                 "firstPoiIndex": None,
             })
             continue
+        members = sorted(cluster)
+        medoid = choose_cluster_medoid(members, distance_matrix)
+        first_choices = [medoid] + members if start_node == -1 else [None]
+        first_choices = list(dict.fromkeys(first_choices))[:10]
+        candidates = []
+        for first in first_choices:
+            initial = nearest_neighbor_route(members, distance_matrix, start_node=start_node, first_poi=first)
+            candidates.append(initial)
+            candidates.append(two_opt(initial, distance_matrix, start_node=start_node, max_passes=8))
+            if start_node == -1:
+                candidates.append(list(reversed(initial)))
+        candidates.append(sorted(members, key=lambda i: (
+            parse_hhmm(attractions[i].closing_time) if parse_hhmm(attractions[i].closing_time) is not None else 1440, i
+        )))
+        baseline = candidates[0]
 
-        first_poi = None
-
-        if day_idx > 0:
-            first_poi = choose_cluster_medoid(
-                cluster,
-                distance_matrix,
+        def quality(route):
+            simulation = simulate_route(
+                route, attractions, distance_matrix, time_matrix,
+                day_start_minute, daily_limit, day_end_minute, start_node=start_node, end_node=None,
+                weekday=(start_weekday + day_idx) % 7 if start_weekday is not None else None,
             )
+            return (-len(simulation["scheduledIndices"]),
+                    round(route_distance(route, distance_matrix, start_node), 8), tuple(route))
 
-        initial_route = nearest_neighbor_route(
-            cluster,
-            time_matrix,
-            start_node=start_node,
-            first_poi=first_poi,
-        )
-
-        initial_distance = route_distance(
-            initial_route,
-            distance_matrix,
-            start_node=start_node,
-        )
-
-        # For local days, keep the medoid fixed as the first
-        # actual POI and optimize only the suffix. This avoids
-        # the earlier "medoid as external node + POI" bug.
-        if day_idx > 0 and len(initial_route) > 1:
-            fixed_first = initial_route[0]
-            suffix = initial_route[1:]
-
-            optimized_suffix = two_opt(
-                suffix,
-                distance_matrix,
-                start_node=fixed_first + 1,
-            )
-
-            optimized_route = [
-                fixed_first,
-                *optimized_suffix,
-            ]
-        else:
-            optimized_route = two_opt(
-                initial_route,
-                distance_matrix,
-                start_node=start_node,
-            )
-
-        optimized_distance = route_distance(
-            optimized_route,
-            distance_matrix,
-            start_node=start_node,
-        )
-
-        improvement = max(
-            0.0,
-            initial_distance - optimized_distance,
-        )
-
-        improvement_percent = (
-            improvement / initial_distance * 100.0
-            if initial_distance > EPS
-            else 0.0
-        )
-
-        optimized_routes.append(optimized_route)
-
+        route = min(candidates, key=quality)
+        initial_distance = route_distance(baseline, distance_matrix, start_node)
+        optimized_distance = route_distance(route, distance_matrix, start_node)
+        improvement = max(0.0, initial_distance - optimized_distance)
+        optimized_routes.append(route)
         diagnostics.append({
             "initialDistanceKm": round(initial_distance, 2),
             "optimizedDistanceKm": round(optimized_distance, 2),
             "improvementKm": round(improvement, 2),
-            "improvementPercent": round(
-                improvement_percent,
-                2,
-            ),
+            "improvementPercent": round(100 * improvement / initial_distance, 2) if initial_distance > EPS else 0.0,
             "startNode": start_node,
-            "startStrategy": (
-                "trip-origin"
-                if day_idx == 0
-                else "cluster-medoid"
-            ),
-            "firstPoiIndex": (
-                optimized_route[0]
-                if optimized_route
-                else None
-            ),
+            "startStrategy": "hotel" if hotel_node is not None else ("trip-origin" if start_node == 0 else "local-start"),
+            "firstPoiIndex": route[0] if route else None,
         })
-
     return optimized_routes, diagnostics
 
 
@@ -1635,11 +1250,101 @@ async def health():
     }
 
 
+@app.post("/reorder-day")
+async def reorder_day(payload: ReorderDayRequest):
+    """Reorder only the existing stops for one itinerary day from a new address."""
+    api_key = os.getenv("GEOAPIFY_API_KEY", "")
+    if not api_key and not payload.static_pune_demo:
+        raise HTTPException(status_code=503, detail="Geoapify routing is not configured.")
+    mode = payload.local_mode if payload.local_mode in ("drive", "walk", "bicycle") else "drive"
+    stops = [stop.model_dump() for stop in payload.stops]
+    if any(not str(stop.get("stop_id") or "").strip() for stop in stops):
+        raise HTTPException(status_code=422, detail="Every day stop needs its saved activity ID.")
+    if len({str(stop["stop_id"]) for stop in stops}) != len(stops):
+        raise HTTPException(status_code=422, detail="Day stop IDs must be unique.")
+
+    points = [(payload.start_latitude, payload.start_longitude)] + [
+        (float(stop["latitude"]), float(stop["longitude"])) for stop in stops
+    ]
+    if payload.static_pune_demo:
+        distances, durations, matrix_diagnostics = await build_travel_matrix(
+            stops, payload.start_latitude, payload.start_longitude, mode, True,
+        )
+    else:
+        matrices, matrix_status = await geoapify_matrix(points, api_key, mode=mode, max_cells=2500)
+        if matrices is None:
+            # Keep every coordinate-backed selected stop routable during a
+            # provider outage. This fallback is intentionally labeled as a
+            # straight-line estimate; it must never be presented as road data.
+            speed_kmh = {"drive": 22.0, "walk": 4.5, "bicycle": 14.0}[mode]
+            distances = [[0.0] * len(points) for _ in points]
+            durations = [[0.0] * len(points) for _ in points]
+            for i, (lat_a, lon_a) in enumerate(points):
+                for j, (lat_b, lon_b) in enumerate(points):
+                    if i == j:
+                        continue
+                    estimate_km = haversine_distance(lat_a, lon_a, lat_b, lon_b)
+                    distances[i][j] = estimate_km
+                    durations[i][j] = estimate_km / speed_kmh * 60.0
+            matrix_diagnostics = {
+                "provider": "tripmitra_haversine_estimate",
+                "status": matrix_status,
+                "fallbackUsed": True,
+                "mode": mode,
+                "distanceBasis": "straight_line_estimate",
+                "liveTraffic": False,
+            }
+        else:
+            distances, durations = matrices
+            matrix_diagnostics = {
+                "provider": "geoapify", "status": matrix_status,
+                "fallbackUsed": False, "mode": mode, "liveTraffic": False,
+            }
+    order = nearest_neighbor_route(list(range(len(stops))), durations, start_node=0)
+    order = two_opt(order, distances, start_node=0, max_passes=25)
+
+    ordered, previous, total_distance, total_minutes = [], 0, 0.0, 0.0
+    for sequence, index in enumerate(order, start=1):
+        stop = stops[index]
+        node = index + 1
+        leg_distance = float(distances[previous][node])
+        leg_minutes = float(durations[previous][node])
+        ordered.append({
+            "stopId": str(stop["stop_id"]), "name": stop["name"],
+            "latitude": float(stop["latitude"]), "longitude": float(stop["longitude"]),
+            "formatted": stop.get("formatted") or "", "sequence": sequence,
+            "estimatedDurationMinutes": max(15, min(480, int(stop.get("estimated_duration", 60) or 60))),
+            "legDistanceKm": round(leg_distance, 2),
+            "legTravelMinutes": int(math.ceil(leg_minutes)),
+        })
+        total_distance += leg_distance
+        total_minutes += leg_minutes
+        previous = node
+
+    geometry = None if payload.static_pune_demo or matrix_diagnostics.get("fallbackUsed") else await geoapify_route_geometry(points=[(payload.start_latitude, payload.start_longitude)] + [
+        (stop["latitude"], stop["longitude"]) for stop in ordered
+    ], api_key=api_key, mode=mode)
+    if not payload.static_pune_demo and not matrix_diagnostics.get("fallbackUsed") and geometry is None and len(ordered) > 1:
+        raise HTTPException(status_code=503, detail="Geoapify could not return road geometry. The saved day was not changed.")
+
+    return {"success": True, "route": {
+        "start": {"latitude": payload.start_latitude, "longitude": payload.start_longitude, "label": payload.start_label},
+        "stops": ordered, "geometry": geometry,
+        "distanceKm": round(total_distance, 2),
+        "drivingMinutes": int(math.ceil(total_minutes)),
+        "matrix": matrix_diagnostics,
+        "algorithm": "nearest_neighbor_2opt", "exact": False,
+    }}
+
+
 @app.post("/generate-plan")
 async def generate_plan(
     payload: TripRequest
 ):
-    attractions = payload.attractions
+    # Canonical order makes tie-breaking independent of selection order.
+    attractions = sorted(payload.attractions, key=lambda a: (
+        a.name.casefold(), a.latitude, a.longitude, a.model_dump_json()
+    ))
 
     if not attractions:
         raise HTTPException(
@@ -1685,44 +1390,75 @@ async def generate_plan(
         physical_window,
     )
 
+    # With no departure or transport booking, a long intercity journey
+    # cannot be placed reliably inside the sightseeing window.
+    separate_transfer = False
+    if payload.destination_latitude is not None and payload.destination_longitude is not None:
+        separate_transfer = haversine_distance(
+            payload.start_latitude, payload.start_longitude,
+            payload.destination_latitude, payload.destination_longitude,
+        ) >= 50.0
+
     # --------------------------------------------------------
     # B. BUILD WEIGHTED GRAPH
     # --------------------------------------------------------
 
+    start_weekday = payload.trip_start_date.weekday() if payload.trip_start_date else None
+    hotel_node = None
+    matrix_lat = payload.destination_latitude if payload.destination_latitude is not None else payload.start_latitude
+    matrix_lon = payload.destination_longitude if payload.destination_longitude is not None else payload.start_longitude
+    if payload.hotel_latitude is not None and payload.hotel_longitude is not None:
+        hotel_node = 0
+        matrix_lat, matrix_lon = payload.hotel_latitude, payload.hotel_longitude
+
     (
-        distance_matrix,
-        time_matrix,
-        matrix_diagnostics,
+        distance_matrix, time_matrix, matrix_diagnostics,
     ) = await build_travel_matrix(
-        attractions,
-        payload.start_latitude,
-        payload.start_longitude,
+        attractions, matrix_lat, matrix_lon, payload.local_mode, payload.static_pune_demo,
     )
 
     # --------------------------------------------------------
-    # C. GREEDY CAPACITY-AWARE PARTITION
+    # C. GROUP PLACES BY DAY AND ORDER EACH DAY LOCALLY
     # --------------------------------------------------------
 
+    route_planner_status = "local_algorithm"
     clusters = capacity_aware_partition(
         attractions,
         payload.total_days,
         effective_daily_limit,
         day_start_minute,
         day_end_minute,
-    )
-
-    # --------------------------------------------------------
-    # D. NEAREST NEIGHBOR + 2-OPT
-    # --------------------------------------------------------
-
-    (
-        optimized_routes,
-        route_diagnostics,
-    ) = optimize_day_routes(
-        clusters,
         distance_matrix,
-        time_matrix,
     )
+    clusters = refine_geographic_clusters(
+        clusters, attractions, distance_matrix, effective_daily_limit
+    )
+    optimized_routes, route_diagnostics = optimize_day_routes(
+        clusters, distance_matrix, time_matrix, attractions,
+        day_start_minute, effective_daily_limit, day_end_minute, False, hotel_node, start_weekday,
+    )
+
+    route_planner_diagnostics = {
+        "provider": "tripmitra_daywise_optimizer",
+        "status": route_planner_status,
+        "selectedPlaces": len(attractions),
+        "assignedPlaces": sum(map(len, optimized_routes)),
+        "openingHoursValidatedLocally": True,
+    }
+
+    def evaluate_day(day, route):
+        simulation = simulate_route(
+            route, attractions, distance_matrix, time_matrix,
+            day_start_minute, effective_daily_limit, day_end_minute,
+            start_node=get_day_start_node(day, separate_transfer, hotel_node), end_node=None,
+            weekday=(start_weekday + day) % 7 if start_weekday is not None else None,
+        )
+        return (len(simulation["scheduledIndices"]), simulation["totalTravelMinutes"],
+                simulation["totalDistanceKm"], simulation["totalWaitMinutes"], simulation["elapsedMinutes"])
+
+    baseline_stats = [evaluate_day(day, route) for day, route in enumerate(optimized_routes)]
+    baseline_routes = [route[:] for route in optimized_routes]
+    optimized_routes, joint_diagnostics = improve_across_days(optimized_routes, evaluate_day, distance_matrix)
 
     # --------------------------------------------------------
     # E. HARD SEQUENTIAL SCHEDULING
@@ -1738,9 +1474,7 @@ async def generate_plan(
     for day_idx, route in enumerate(
         optimized_routes
     ):
-        start_node = get_day_start_node(
-            day_idx
-        )
+        start_node = get_day_start_node(day_idx, separate_transfer, hotel_node)
 
         simulation = simulate_route(
             route,
@@ -1750,7 +1484,8 @@ async def generate_plan(
             day_start_minute,
             effective_daily_limit,
             day_end_minute,
-            start_node=start_node,
+            start_node=start_node, end_node=None,
+            weekday=(start_weekday + day_idx) % 7 if start_weekday is not None else None,
         )
 
         feasible_routes.append(
@@ -1781,6 +1516,7 @@ async def generate_plan(
         day_start_minute,
         effective_daily_limit,
         day_end_minute,
+        separate_transfer, None, start_weekday,
     )
 
     # --------------------------------------------------------
@@ -1800,9 +1536,7 @@ async def generate_plan(
     ):
         route = repaired_routes[day_idx]
 
-        start_node = get_day_start_node(
-            day_idx
-        )
+        start_node = get_day_start_node(day_idx, separate_transfer, hotel_node)
 
         final_simulation = simulate_route(
             route,
@@ -1812,7 +1546,8 @@ async def generate_plan(
             day_start_minute,
             effective_daily_limit,
             day_end_minute,
-            start_node=start_node,
+            start_node=start_node, end_node=None,
+            weekday=(start_weekday + day_idx) % 7 if start_weekday is not None else None,
         )
 
         # Defensive check.
@@ -1861,12 +1596,19 @@ async def generate_plan(
             ]
         )
 
-        diagnostic = (
-            route_diagnostics[day_idx]
-            if day_idx
-            < len(route_diagnostics)
-            else {}
-        )
+        comparable_day = set(route) == set(baseline_routes[day_idx]) and len(final_route) == len(route)
+        before = baseline_stats[day_idx][2] if comparable_day else final_simulation["totalDistanceKm"]
+        after = final_simulation["totalDistanceKm"]
+        saved = max(0.0, before - after) if comparable_day else 0.0
+        diagnostic = {
+            "startNode": start_node,
+            "startStrategy": "hotel" if hotel_node is not None else ("trip-origin" if start_node == 0 else "local-start"),
+            "firstPoiIndex": final_simulation["scheduledIndices"][0] if final_route else None,
+            "initialDistanceKm": round(before, 2), "optimizedDistanceKm": round(after, 2),
+            "improvementKm": round(saved, 2),
+            "improvementPercent": round(100 * saved / before, 2) if before > EPS else 0.0,
+            "comparisonAvailable": comparable_day,
+        }
 
         days.append({
             "dayNumber":
@@ -1876,6 +1618,7 @@ async def generate_plan(
                 final_route,
 
             "metrics": {
+                **route_quality(final_simulation["scheduledIndices"], distance_matrix, [a.name for a in attractions]),
                 "places":
                     len(final_route),
 
@@ -1914,6 +1657,28 @@ async def generate_plan(
                 **diagnostic,
             },
         })
+
+    # Fetch a road-following geometry for each scheduled day after its stop
+    # order is settled. If geometry is unavailable, retain the itinerary and
+    # let the UI show stop markers without drawing an estimated straight line.
+    route_api_key = os.getenv("GEOAPIFY_API_KEY", "")
+    geometry_limit = asyncio.Semaphore(3)
+    async def add_day_geometry(day):
+        route_points = [(matrix_lat, matrix_lon)] + [
+            (float(place["latitude"]), float(place["longitude"])) for place in day["route"]
+        ]
+        if payload.static_pune_demo:
+            day["routeGeometry"] = None
+        else:
+            async with geometry_limit:
+                day["routeGeometry"] = await geoapify_route_geometry(route_points, route_api_key, mode=payload.local_mode)
+        day["routeStart"] = {
+            "latitude": matrix_lat,
+            "longitude": matrix_lon,
+            "label": payload.hotel_address if payload.hotel_latitude is not None and payload.hotel_longitude is not None
+                else "Destination center",
+        }
+    await asyncio.gather(*(add_day_geometry(day) for day in days))
 
     # --------------------------------------------------------
     # H. EXPLICIT UNSCHEDULED REPORT
@@ -1964,23 +1729,9 @@ async def generate_plan(
         scheduled_global
     )
 
-    initial_distance_total = sum(
-        diagnostic.get(
-            "initialDistanceKm",
-            0.0,
-        )
-        for diagnostic
-        in route_diagnostics
-    )
-
-    optimized_distance_total = sum(
-        diagnostic.get(
-            "optimizedDistanceKm",
-            0.0,
-        )
-        for diagnostic
-        in route_diagnostics
-    )
+    comparison_available = sum(x[0] for x in baseline_stats) == selected_count and scheduled_count == selected_count
+    optimized_distance_total = total_distance
+    initial_distance_total = sum(x[2] for x in baseline_stats) if comparison_available else total_distance
 
     distance_improvement = max(
         0.0,
@@ -2002,6 +1753,9 @@ async def generate_plan(
         "days": days,
 
         "tripSummary": {
+            "comparisonAvailable": comparison_available,
+            "intercityTransferSeparate": separate_transfer,
+            "hotelAnchored": hotel_node is not None,
             "selectedPlaces":
                 selected_count,
 
@@ -2062,8 +1816,31 @@ async def generate_plan(
         "optimization": {
             "matrix":
                 matrix_diagnostics,
+            "planner": route_planner_diagnostics,
+            "jointSearch": joint_diagnostics,
+            "quality": {
+                "matrixProvider": matrix_diagnostics.get("provider"),
+                "matrixStatus": matrix_diagnostics.get("status", matrix_diagnostics.get("geoapifyStatus")),
+                "itineraryProvider": route_planner_diagnostics["provider"],
+                "itineraryPlannerStatus": route_planner_status,
+                "searchLimited": joint_diagnostics["limited"],
+                "evaluations": joint_diagnostics["evaluations"],
+                "comparisonAvailable": comparison_available,
+                "initialDistanceKm": round(initial_distance_total, 2),
+                "finalDistanceKm": round(total_distance, 2),
+                "days": [{"dayNumber": day["dayNumber"], **{
+                    key: day["metrics"][key] for key in (
+                        "distanceKm", "travelMinutes", "diameterKm", "maxLocalLegKm",
+                        "detourAboveTreeKm", "longLegs"
+                    )
+                }} for day in days],
+            },
 
             "algorithms": [
+                {
+                    "name": "Joint Multi-Day Local Search",
+                    "purpose": "Improve day assignments and stop order using travel and feasibility costs.",
+                },
                 {
                     "name":
                         "Weighted Travel Graph",

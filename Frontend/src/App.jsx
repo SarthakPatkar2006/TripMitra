@@ -1,19 +1,22 @@
-import React from 'react';
+import React, { lazy, Suspense } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
-import Login from './pages/Login';
-import Register from './pages/Register';
-import Dashboard from './pages/Dashboard';
-import CreateTrip from './pages/CreateTrip';
-import TripDetails from './pages/TripDetails';
-import InviteResponse from './pages/InviteResponse';
 import ProtectedRoute from "./pages/ProtectedRoute";
 import PublicRoute from "./pages/PublicRoute";
-import InvitePage from "./pages/InvitePage";
+const Login = lazy(() => import('./pages/Login'));
+const LandingPage = lazy(() => import('./pages/LandingPage'));
+const Register = lazy(() => import('./pages/Register'));
+const Dashboard = lazy(() => import('./pages/Dashboard'));
+const CreateTrip = lazy(() => import('./pages/CreateTrip'));
+const TripDetails = lazy(() => import('./pages/TripDetails'));
+const TripRecommendationsPage = lazy(() => import('./pages/TripRecommendationsPage'));
+const InviteResponse = lazy(() => import('./pages/InviteResponse'));
+const InvitePage = lazy(() => import('./pages/InvitePage'));
 function App() {
   return (
     <BrowserRouter>
+      <Suspense fallback={<div className="td-status" role="status">Loading TripMitra…</div>}>
       <Routes>
-  <Route path="/" element={<Navigate to="/login" />} />
+  <Route path="/" element={<LandingPage />} />
 
   <Route
     path="/login"
@@ -55,6 +58,10 @@ function App() {
     }
   />
 
+  <Route path="/trip/:id/recommendations" element={
+    <ProtectedRoute><TripRecommendationsPage /></ProtectedRoute>
+  } />
+
   <Route
     path="/trip/:id"
     element={
@@ -72,8 +79,9 @@ function App() {
       </ProtectedRoute>
     }
   />
-  <Route path="*" element={<Navigate to="/login" replace />} />
+  <Route path="*" element={<Navigate to="/" replace />} />
 </Routes>
+      </Suspense>
     </BrowserRouter>
   );
 }

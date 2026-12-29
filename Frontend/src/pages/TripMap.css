@@ -185,14 +185,6 @@
   margin: 0;
 }
 
-.trip-popup__cost {
-  font-size: 13px;
-  color: #3B6D11;
-  font-weight: 500;
-  padding: 0 12px 10px;
-  margin: 0;
-}
-
 /* ── Footer ── */
 .trip-map-footer {
   display: flex;

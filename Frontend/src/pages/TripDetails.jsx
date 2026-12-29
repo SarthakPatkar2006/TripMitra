@@ -1,21 +1,16 @@
 import React, { useState, useEffect } from "react";
-import { useParams, Link, useNavigate } from "react-router-dom";
+import { useParams, Link, useNavigate, useSearchParams } from "react-router-dom";
 import api from "../api/axiosInstance";
 import "./TripDetails.css";
-import TripMap from "./TripMap";
-
-import TripTabs from "../components/trip/TripTabs";
-import TripOverview from "../components/trip/TripOverview";
-import TripMembers from "../components/trip/TripMembers";
-import TripRecommendations from "../components/trip/TripRecommendations";
-import TripExpenses from "../components/trip/TripExpenses/TripExpenses";
-import TripNotes from "../components/trip/TripNotes";
+import TripDashboardView from "../components/trip/TripDashboardView";
+import { AlertTriangle, X } from "lucide-react";
 
 export default function TripDetails() {
   const { id } = useParams();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
 
-  const [activeTab, setActiveTab] = useState("overview");
+  const [activeTab, setActiveTab] = useState(() => ["overview", "planner", "members", "expenses"].includes(searchParams.get("tab")) ? searchParams.get("tab") : "overview");
   const [trip, setTrip] = useState(null);
   const [itinerary, setItinerary] = useState([]);
   const [userRole, setUserRole] = useState("member");
@@ -24,6 +19,10 @@ export default function TripDetails() {
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState("");
   const [members, setMembers] = useState([]);
+  const [actionError, setActionError] = useState("");
+  const [confirmAction, setConfirmAction] = useState(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const currentDayData = itinerary.find((day) => Number(day.dayNumber) === Number(activeDay));
 
   // Day Modal
   const [showAddDayModal, setShowAddDayModal] = useState(false);
@@ -35,9 +34,6 @@ export default function TripDetails() {
     title: "",
     description: "",
     location: "",
-    startTime: "",
-    endTime: "",
-    estimatedCost: ""
   });
 
   useEffect(() => {
@@ -48,13 +44,16 @@ export default function TripDetails() {
   const fetchTripData = async () => {
     try {
       setIsLoading(true);
+      setError("");
 
       const tripRes = await api.get(`/trips/${id}`);
-      setTrip(tripRes.data.trip || tripRes.data);
+      const loadedTrip = tripRes.data.trip || tripRes.data;
+      setTrip(loadedTrip);
       setUserRole(tripRes.data.userRole || "member");
 
       const planRes = await api.get(`/planner/${id}`);
       const days = planRes.data.days || [];
+      setTrip({ ...loadedTrip, tripSummary: planRes.data.trip?.tripSummary || loadedTrip.tripSummary });
       setItinerary(days);
 
       if (days.length > 0 && !days.find((d) => d.dayNumber === activeDay)) {
@@ -62,7 +61,7 @@ export default function TripDetails() {
       }
     } catch (err) {
       console.error(err);
-      setError("Could not load itinerary.");
+      setError(err.response?.data?.message || "Could not load this trip. Check that you have joined it and try again.");
     } finally {
       setIsLoading(false);
     }
@@ -78,19 +77,25 @@ export default function TripDetails() {
     }
   };
 
-  const handleDeleteTrip = async () => {
-    const confirmDelete = window.confirm(
-      "Are you sure you want to permanently delete this trip?"
-    );
-    if (!confirmDelete) return;
-
-    try {
+  const handleDeleteTrip = () => setConfirmAction({
+    title: "Delete this trip?",
+    description: "This permanently removes the itinerary, group expenses, invitations, and trip members. This action cannot be undone.",
+    confirmLabel: "Delete trip",
+    run: async () => {
       await api.delete(`/trips/${id}`);
-      alert("Trip deleted successfully.");
       navigate("/dashboard");
+    },
+  });
+
+  const executeConfirm = async () => {
+    if (!confirmAction || confirmBusy) return;
+    setConfirmBusy(true);
+    try {
+      await confirmAction.run();
+      setConfirmAction(null);
     } catch (err) {
-      alert(err.response?.data?.message || "Failed to delete trip.");
-    }
+      setConfirmAction({ ...confirmAction, error: err.response?.data?.message || "Could not complete this action. Please try again." });
+    } finally { setConfirmBusy(false); }
   };
 
   // ==========================
@@ -118,24 +123,22 @@ export default function TripDetails() {
     }
   };
 
-  const handleDeleteDay = async (dayId) => {
-    const confirmDelete = window.confirm("Delete this day and all activities?");
-    if (!confirmDelete) return;
-
-    try {
+  const handleDeleteDay = (dayId) => setConfirmAction({
+    title: "Delete this day?",
+    description: "This also deletes every stop saved on this day.",
+    confirmLabel: "Delete day",
+    run: async () => {
       await api.delete(`/itineraries/${dayId}`);
       setActiveDay(1);
-      fetchTripData();
-    } catch (err) {
-      alert(err.response?.data?.message || "Failed to delete day.");
-    }
-  };
+      await fetchTripData();
+    },
+  });
 
   // ==========================
   // Activity CRUD
   // ==========================
 
-  const currentDayData = itinerary.find((day) => day.dayNumber === activeDay);
+
 
   const handleCreateActivity = async () => {
     if (!currentDayData) return;
@@ -149,9 +152,6 @@ export default function TripDetails() {
         title: newActivity.title,
         description: newActivity.description,
         location: newActivity.location,
-        startTime: newActivity.startTime,
-        endTime: newActivity.endTime,
-        estimatedCost: Number(newActivity.estimatedCost) || 0
       });
 
       setShowActivityModal(false);
@@ -159,9 +159,6 @@ export default function TripDetails() {
         title: "",
         description: "",
         location: "",
-        startTime: "",
-        endTime: "",
-        estimatedCost: ""
       });
       fetchTripData();
     } catch (err) {
@@ -169,287 +166,39 @@ export default function TripDetails() {
     }
   };
 
-  const handleDeleteActivity = async (activityId) => {
-    const confirmDelete = window.confirm("Delete activity?");
-    if (!confirmDelete) return;
+  const handleDeleteActivity = (activityId, title) => setConfirmAction({
+    title: "Remove this stop?",
+    description: `${title || "This stop"} will be removed from the shared itinerary.`,
+    confirmLabel: "Remove stop",
+    run: async () => { await api.delete(`/activities/${activityId}`); await fetchTripData(); },
+  });
 
+  const handleToggleVisited = async (activity) => {
+    setActionError("");
     try {
-      await api.delete(`/activities/${activityId}`);
-      fetchTripData();
-    } catch (err) {
-      alert(err.response?.data?.message || "Failed to delete activity.");
-    }
+      const response = await api.patch(`/activities/${activity._id}/visited`, { isCompleted: !activity.isCompleted });
+      const updated = response.data.activity;
+      setItinerary((days) => days.map((day) => ({ ...day, activities: (day.activities || []).map((item) => String(item._id) === String(updated._id) ? updated : item) })));
+    } catch (err) { setActionError(err.response?.data?.message || "Could not update this stop. Please try again."); }
   };
 
   // ==========================
   // Loading / Error states
   // ==========================
 
-  if (isLoading) {
-    return (
-      <div className="loading-screen">
-        <div className="loading-compass">🧭</div>
-        <p>Plotting your route...</p>
-      </div>
-    );
-  }
-
-  if (error) {
-    return (
-      <div className="error-screen">
-        <div className="error-emoji">🗺️💥</div>
-        <p>{error}</p>
-      </div>
-    );
-  }
-
-  if (!trip) {
-    return (
-      <div className="error-screen">
-        <div className="error-emoji">🧐</div>
-        <p>Trip not found.</p>
-      </div>
-    );
-  }
-
-  const totalDays = itinerary.length;
-  const totalStops = itinerary.reduce(
-    (sum, d) => sum + (d.activities?.length || 0),
-    0
-  );
+  if (isLoading) return <div className="td-status" role="status">Loading trip dashboard...</div>;
+  if (error || !trip) return <div className="td-status" role="alert">{error || "Trip not found."} <Link to="/dashboard">All trips</Link></div>;
 
   return (
     <div className="trip-details-layout">
-      {/* ================= HEADER ================= */}
-      <header className="details-header">
-        <div className="header-blob blob-1"></div>
-        <div className="header-blob blob-2"></div>
-
-        <div className="details-nav">
-          <Link to="/dashboard" className="back-link">
-            <span className="back-arrow">←</span> Dashboard
-          </Link>
-
-          <div className="nav-actions">
-            {userRole === "owner" && (
-              <button onClick={handleDeleteTrip} className="delete-trip-btn">
-                🗑️ Delete Trip
-              </button>
-            )}
-          </div>
-        </div>
-
-        <div className="trip-hero-content">
-          <span className="hero-eyebrow">✈️ Trip Plan</span>
-          <h1>{trip.destination}</h1>
-
-          <p className="trip-route">
-            <span className="route-pin">📍</span> From {trip.origin}{" "}
-            <span className="route-dot">•</span>{" "}
-            {new Date(trip.startDate).toLocaleDateString()} →{" "}
-            {new Date(trip.endDate).toLocaleDateString()}
-          </p>
-
-          <div className="trip-badges">
-            <span className="badge badge-budget">
-              💰 Budget ₹{trip.budget}
-            </span>
-            <span className="badge badge-role">
-              {userRole === "owner" ? "👑" : "🙋"} {userRole.toUpperCase()}
-            </span>
-            <span className="badge badge-days">📅 {totalDays} Days</span>
-            <span className="badge badge-stops">🎯 {totalStops} Stops</span>
-          </div>
-        </div>
-      </header>
-
-      <TripTabs activeTab={activeTab} setActiveTab={setActiveTab} />
-
-      <div className="trip-tab-content">
-        {activeTab === "overview" && (
-          <TripOverview trip={trip} itinerary={itinerary} userRole={userRole} />
-        )}
-
-        {activeTab === "members" && (
-          <TripMembers tripId={id} userRole={userRole} />
-        )}
-
-        {activeTab === "planner" && (
-          <>
-            {/* ================= MAP ================= */}
-            <div className="map-section">
-              <TripMap days={itinerary} />
-            </div>
-
-            {/* ================= BODY ================= */}
-            <main className="itinerary-container">
-              {/* ========= LEFT SIDEBAR ========= */}
-              <aside className="day-tabs">
-                <div className="sidebar-header">
-                  <h3>🗓️ Your Itinerary</h3>
-
-                  {userRole === "owner" && (
-                    <button
-                      className="add-day-btn"
-                      onClick={() => setShowAddDayModal(true)}
-                    >
-                      + Day
-                    </button>
-                  )}
-                </div>
-
-                {itinerary.length === 0 ? (
-                  <div className="no-days">
-                    <span className="no-days-emoji">🌴</span>
-                    <p>No days planned yet.</p>
-                  </div>
-                ) : (
-                  itinerary.map((day, idx) => (
-                    <div
-                      key={day._id}
-                      className={`tab-btn ${
-                        activeDay === day.dayNumber ? "active" : ""
-                      }`}
-                      style={{ "--accent-index": idx % 5 }}
-                      onClick={() => setActiveDay(day.dayNumber)}
-                    >
-                      <div className="tab-day-number">{day.dayNumber}</div>
-
-                      <div className="tab-info">
-                        <div className="tab-title">Day {day.dayNumber}</div>
-                        <div className="tab-date">
-                          {new Date(day.date).toLocaleDateString(undefined, {
-                            weekday: "short",
-                            month: "short",
-                            day: "numeric"
-                          })}
-                        </div>
-                      </div>
-
-                      {userRole === "owner" && (
-                        <button
-                          className="delete-day-btn"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleDeleteDay(day._id);
-                          }}
-                        >
-                          ✕
-                        </button>
-                      )}
-                    </div>
-                  ))
-                )}
-              </aside>
-
-              {/* ========= ACTIVITIES ========= */}
-              <section className="activities-feed">
-                {currentDayData ? (
-                  <>
-                    <div className="feed-header">
-                      <div>
-                        <h2>
-                          🌟 Day {currentDayData.dayNumber} Plan
-                        </h2>
-
-                        {currentDayData.notes && (
-                          <p className="day-notes">
-                            📝 {currentDayData.notes}
-                          </p>
-                        )}
-                      </div>
-
-                      {userRole === "owner" && (
-                        <button
-                          className="add-activity-btn"
-                          onClick={() => setShowActivityModal(true)}
-                        >
-                          ✨ Add Stop
-                        </button>
-                      )}
-                    </div>
-
-                    {currentDayData.activities?.length > 0 ? (
-                      <div className="timeline">
-                        {currentDayData.activities.map((activity, idx) => (
-                          <div
-                            key={activity._id}
-                            className="activity-card"
-                            style={{ "--accent-index": idx % 5 }}
-                          >
-                            <div className="activity-bullet"></div>
-
-                            <div className="activity-content">
-                              <h3>{activity.title}</h3>
-
-                              {activity.location && (
-                                <p className="location">
-                                  📍 {activity.location}
-                                </p>
-                              )}
-
-                              {activity.description && (
-                                <p className="description">
-                                  {activity.description}
-                                </p>
-                              )}
-
-                              <div className="activity-meta">
-                                {activity.startTime && activity.endTime && (
-                                  <span className="meta-chip time-chip">
-                                    🕒 {activity.startTime} - {activity.endTime}
-                                  </span>
-                                )}
-
-                                {activity.estimatedCost > 0 && (
-                                  <span className="meta-chip cost-chip">
-                                    💰 ₹{activity.estimatedCost}
-                                  </span>
-                                )}
-                              </div>
-
-                              {userRole === "owner" && (
-                                <button
-                                  className="delete-activity-btn"
-                                  onClick={() =>
-                                    handleDeleteActivity(activity._id)
-                                  }
-                                >
-                                  Delete
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    ) : (
-                      <div className="empty-activities">
-                        <span className="empty-emoji">🏖️</span>
-                        <p>No activities scheduled for this day yet.</p>
-                      </div>
-                    )}
-                  </>
-                ) : (
-                  <div className="empty-activities">
-                    <span className="empty-emoji">👆</span>
-                    <p>Select a day to view details.</p>
-                  </div>
-                )}
-              </section>
-            </main>
-          </>
-        )}
-
-        {activeTab === "recommendations" && (
-          <TripRecommendations trip={trip} itinerary={itinerary} />
-        )}
-
-        {activeTab === "expenses" && (
-          <TripExpenses tripId={id} members={members} />
-        )}
-
-        {activeTab === "notes" && <TripNotes trip={trip} tripId={id} />}
-      </div>
+      <TripDashboardView trip={trip} id={id} itinerary={itinerary} members={members} userRole={userRole}
+        activeTab={activeTab} setActiveTab={setActiveTab} activeDay={activeDay} setActiveDay={setActiveDay}
+        onDeleteTrip={handleDeleteTrip} onAddDay={() => setShowAddDayModal(true)}
+        onDeleteDay={handleDeleteDay} onAddActivity={() => setShowActivityModal(true)}
+        onDeleteActivity={handleDeleteActivity}
+        onToggleVisited={handleToggleVisited}
+        actionError={actionError}
+        onDayReplanned={(updatedDay) => setItinerary((current) => current.map((day) => String(day._id) === String(updatedDay._id) ? updatedDay : day))} />
 
       {/* ================= ADD DAY MODAL ================= */}
       {showAddDayModal && (
@@ -475,14 +224,6 @@ export default function TripDetails() {
                 }
               />
 
-              <label>Notes</label>
-              <textarea
-                placeholder="Optional notes..."
-                value={newDay.notes}
-                onChange={(e) =>
-                  setNewDay({ ...newDay, notes: e.target.value })
-                }
-              />
             </div>
 
             <div className="modal-actions">
@@ -547,48 +288,6 @@ export default function TripDetails() {
                 }
               />
 
-              <div className="form-row">
-                <div className="form-col">
-                  <label>Start Time</label>
-                  <input
-                    type="time"
-                    value={newActivity.startTime}
-                    onChange={(e) =>
-                      setNewActivity({
-                        ...newActivity,
-                        startTime: e.target.value
-                      })
-                    }
-                  />
-                </div>
-
-                <div className="form-col">
-                  <label>End Time</label>
-                  <input
-                    type="time"
-                    value={newActivity.endTime}
-                    onChange={(e) =>
-                      setNewActivity({
-                        ...newActivity,
-                        endTime: e.target.value
-                      })
-                    }
-                  />
-                </div>
-              </div>
-
-              <label>Estimated Cost</label>
-              <input
-                type="number"
-                placeholder="500"
-                value={newActivity.estimatedCost}
-                onChange={(e) =>
-                  setNewActivity({
-                    ...newActivity,
-                    estimatedCost: e.target.value
-                  })
-                }
-              />
             </div>
 
             <div className="modal-actions">
@@ -605,6 +304,15 @@ export default function TripDetails() {
           </div>
         </div>
       )}
+      {confirmAction && <div className="td-confirm-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !confirmBusy) setConfirmAction(null); }}>
+        <section className="td-confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="td-confirm-title" aria-describedby="td-confirm-description">
+          <button className="td-confirm-close" type="button" aria-label="Close confirmation" disabled={confirmBusy} onClick={() => setConfirmAction(null)}><X size={18} /></button>
+          <span className="td-confirm-icon"><AlertTriangle size={22} /></span>
+          <h2 id="td-confirm-title">{confirmAction.title}</h2><p id="td-confirm-description">{confirmAction.description}</p>
+          {confirmAction.error && <p className="td-confirm-error" role="alert">{confirmAction.error}</p>}
+          <div className="td-confirm-actions"><button type="button" disabled={confirmBusy} onClick={() => setConfirmAction(null)}>Cancel</button><button className="danger" type="button" disabled={confirmBusy} onClick={executeConfirm}>{confirmBusy ? "Working…" : confirmAction.confirmLabel}</button></div>
+        </section>
+      </div>}
     </div>
   );
 }

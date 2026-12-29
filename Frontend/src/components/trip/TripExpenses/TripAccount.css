@@ -1,0 +1,235 @@
+.trip-account {
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+  padding: clamp(1rem, 2.5vw, 1.75rem);
+  border: 1px solid #d9e7e1;
+  border-radius: 24px;
+  background: linear-gradient(145deg, #f7fbf8, #f7faff 62%, #f8fafc);
+}
+
+.trip-account-header,
+.trip-account-title,
+.account-section-heading {
+  display: flex;
+  align-items: center;
+}
+
+.trip-account-header {
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.trip-account-title {
+  gap: .85rem;
+}
+
+.trip-account-icon {
+  display: grid;
+  width: 46px;
+  height: 46px;
+  flex: 0 0 46px;
+  place-items: center;
+  border-radius: 15px;
+  background: #e1f1e9;
+  color: #247453;
+}
+
+.trip-account-kicker {
+  color: #48816a;
+  font-size: .68rem;
+  font-weight: 800;
+  letter-spacing: .13em;
+}
+
+.trip-account-title h2 {
+  margin: .2rem 0;
+  color: #17392f;
+  font-size: 1.35rem;
+}
+
+.trip-account-title p,
+.account-section-heading p {
+  margin: 0;
+  color: #6b7c75;
+  font-size: .83rem;
+}
+
+.trip-account-refresh {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .45rem;
+  padding: .65rem .85rem;
+  border: 1px solid #d1e1d9;
+  border-radius: 12px;
+  background: #fff;
+  color: #335c4c;
+  font: inherit;
+  font-size: .82rem;
+  cursor: pointer;
+}
+
+.account-net-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 1.1rem 1.25rem;
+  border: 1px solid #dce8e2;
+  border-radius: 18px;
+  background: rgba(255, 255, 255, .86);
+}
+
+.account-net-card span {
+  color: #64756e;
+  font-size: .78rem;
+}
+
+.account-net-card p {
+  margin: .25rem 0 0;
+  color: #28453b;
+  font-weight: 650;
+}
+
+.account-net-card > strong {
+  font-size: 1.35rem;
+  white-space: nowrap;
+}
+
+.account-net-card.is-credit > strong { color: #148055; }
+.account-net-card.is-debt > strong { color: #bd493c; }
+.account-net-card.is-even > strong { color: #3d7860; }
+
+.account-transfer-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+}
+
+.account-transfer-section {
+  min-width: 0;
+  padding: 1rem;
+  border: 1px solid #e1e9e5;
+  border-radius: 19px;
+  background: #fff;
+}
+
+.account-section-heading {
+  gap: .7rem;
+  padding-bottom: .9rem;
+  border-bottom: 1px solid #edf1ef;
+}
+
+.account-section-icon {
+  display: grid;
+  width: 35px;
+  height: 35px;
+  flex: 0 0 35px;
+  place-items: center;
+  border-radius: 12px;
+}
+
+.account-section-icon.pay { background: #fff0ed; color: #bd493c; }
+.account-section-icon.receive { background: #e9f7ef; color: #148055; }
+
+.account-section-heading h3 {
+  margin: 0 0 .18rem;
+  color: #203a31;
+  font-size: .97rem;
+}
+
+.account-section-heading > strong {
+  min-width: 27px;
+  margin-left: auto;
+  padding: .28rem .5rem;
+  border-radius: 999px;
+  background: #f2f5f4;
+  color: #49645a;
+  text-align: center;
+  font-size: .78rem;
+}
+
+.account-transfer-list {
+  display: flex;
+  flex-direction: column;
+  gap: .65rem;
+  padding-top: .75rem;
+}
+
+.account-transfer {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: .65rem;
+  padding: .7rem .75rem;
+  border: 1px solid #edf1ef;
+  border-radius: 14px;
+  background: #fbfcfc;
+}
+
+.account-transfer.is-pay .account-transfer-icon { color: #bd493c; background: #fff0ed; }
+.account-transfer.is-receive .account-transfer-icon { color: #148055; background: #e9f7ef; }
+
+.account-transfer-icon {
+  display: grid;
+  width: 34px;
+  height: 34px;
+  place-items: center;
+  border-radius: 11px;
+}
+
+.account-transfer-person { min-width: 0; }
+.account-transfer-person strong,
+.account-transfer-person span { display: block; overflow: hidden; text-overflow: ellipsis; }
+.account-transfer-person strong { color: #203a31; font-size: .88rem; white-space: nowrap; }
+.account-transfer-person span { margin-top: .12rem; color: #7a8983; font-size: .71rem; }
+.account-transfer-amount { color: #263f35; font-size: .92rem; white-space: nowrap; }
+.is-pay .account-transfer-amount { color: #bd493c; }
+.is-receive .account-transfer-amount { color: #148055; }
+
+.account-transfer-empty {
+  padding: 1rem .75rem;
+  color: #788780;
+  font-size: .85rem;
+}
+
+.trip-account-disclaimer,
+.trip-account-note {
+  margin: 0;
+  color: #73817b;
+  font-size: .78rem;
+  line-height: 1.5;
+}
+
+.trip-account-state {
+  padding: 2rem;
+  border: 1px solid #e1e9e5;
+  border-radius: 20px;
+  background: #fff;
+  color: #52665d;
+}
+
+.trip-account-state.is-error button {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+  padding: .55rem .75rem;
+  border: 0;
+  border-radius: 10px;
+  background: #214f42;
+  color: #fff;
+  cursor: pointer;
+}
+
+@media (max-width: 760px) {
+  .trip-account-header { align-items: flex-start; }
+  .trip-account-refresh { flex: 0 0 auto; }
+  .account-transfer-columns { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 480px) {
+  .trip-account-header { flex-direction: column; }
+  .trip-account-refresh { width: 100%; }
+  .account-net-card { align-items: flex-start; flex-direction: column; }
+}

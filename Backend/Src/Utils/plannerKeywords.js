@@ -134,6 +134,8 @@ export const TRIP_TYPE_KEYWORDS = {
     "park",
     "viewpoint",
     "gallery"
-  ]
+  ],
+
+  mix: []
 
 };

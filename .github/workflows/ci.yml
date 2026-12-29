@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            Backend/package-lock.json
+            Frontend/package-lock.json
+      - name: Verify backend
+        working-directory: Backend
+        run: |
+          npm ci
+          npm run lint
+          npm run validate:places
+          npm test
+      - name: Build frontend
+        working-directory: Frontend
+        run: |
+          npm ci
+          npm run build

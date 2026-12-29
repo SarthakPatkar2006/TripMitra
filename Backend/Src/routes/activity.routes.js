@@ -3,7 +3,8 @@ import { Router } from "express";
 import {
   addActivity,
   updateActivity,
-  deleteActivity
+  deleteActivity,
+  markActivityVisited
 } from "../Controllers/activity.controller.js";
 
 import {
@@ -22,6 +23,12 @@ router.put(
   "/:id",
   protect,
   updateActivity
+);
+
+router.patch(
+  "/:id/visited",
+  protect,
+  markActivityVisited
 );
 
 router.delete(

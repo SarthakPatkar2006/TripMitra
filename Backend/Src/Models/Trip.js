@@ -132,6 +132,7 @@ const tripSchema =
           "family",
           "luxury",
           "solo",
+          "mix",
         ],
       },
 
@@ -216,6 +217,13 @@ const tripSchema =
         default: "hotel",
       },
 
+      accommodationLocation: {
+        address: { type: String, default: null },
+        latitude: { type: Number, default: null, min: -90, max: 90 },
+        longitude: { type: Number, default: null, min: -180, max: 180 },
+      },
+      localMode: { type: String, enum: ["drive", "walk", "bicycle"], default: "drive" },
+
       numberOfTravelers: {
         type: Number,
         default: 1,
@@ -253,20 +261,12 @@ const tripSchema =
           default: 0,
         },
 
-        totalEstimatedCost: {
-          type: Number,
-          default: 0,
-        },
 
         tripType: {
           type: String,
           default: "",
         },
 
-        effectiveBudget: {
-          type: Number,
-          default: 0,
-        },
 
         effectiveDailyTimeLimit: {
           type: Number,
@@ -277,6 +277,12 @@ const tripSchema =
           type: Boolean,
           default: false,
         },
+        intercityTransferSeparate: { type: Boolean, default: false },
+        routeOnly: { type: Boolean, default: false },
+        hotelAnchored: { type: Boolean, default: false },
+        matrixProvider: { type: String, default: "unknown" },
+        qualityDiagnostics: { type: mongoose.Schema.Types.Mixed, default: null },
+        unscheduledPlaceNames: { type: [String], default: [] },
       },
 
       /*
@@ -339,10 +345,6 @@ const tripSchema =
           default: 0,
         },
 
-        budgetViolation: {
-          type: Number,
-          default: 0,
-        },
 
         overloadMinutes: {
           type: Number,
@@ -408,6 +410,5 @@ const Trip =
     "Trip",
     tripSchema
   );
-
 
 export default Trip;

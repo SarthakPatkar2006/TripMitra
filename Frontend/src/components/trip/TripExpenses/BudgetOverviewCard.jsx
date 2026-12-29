@@ -28,27 +28,27 @@ export default function BudgetOverviewCard({
     switch (status) {
       case "over_budget":
         return {
-          title: "Over Budget",
+          title: "Limit Reached",
           message:
-            "You've exceeded the allocated trip budget. Consider reducing future expenses.",
+            "Recorded group expenses have reached the shared limit.",
           icon: AlertTriangle,
           className: "danger",
         };
 
       case "near_limit":
         return {
-          title: "Budget Warning",
+          title: "Near Limit",
           message:
-            "You're approaching your trip budget. Spend carefully for the remaining days.",
+            "Recorded group expenses are approaching the shared limit.",
           icon: TrendingUp,
           className: "warning",
         };
 
       default:
         return {
-          title: "Budget Healthy",
+          title: "Within Limit",
           message:
-            "Great! Your expenses are currently well within the allocated budget.",
+            "The group’s recorded expenses are within its shared limit.",
           icon: CheckCircle2,
           className: "success",
         };
@@ -61,8 +61,8 @@ export default function BudgetOverviewCard({
     <section className="budget-card">
       <div className="budget-card-header">
         <div>
-          <h2>Budget Overview</h2>
-          <p>Track your trip spending in real time.</p>
+          <h2>Shared expense limit</h2>
+          <p>Compare the group’s recorded expenses with its planned limit.</p>
         </div>
 
         <div className={`budget-chip ${statusData.className}`}>
@@ -78,7 +78,7 @@ export default function BudgetOverviewCard({
           </div>
 
           <div>
-            <span>Total Budget</span>
+            <span>Expense limit</span>
             <h3>{formatCurrency(budget)}</h3>
           </div>
         </div>
@@ -108,7 +108,7 @@ export default function BudgetOverviewCard({
 
       <div className="progress-wrapper">
         <div className="progress-label">
-          <span>Budget Usage</span>
+          <span>Expense limit used</span>
           <strong>{Math.round(percent)}%</strong>
         </div>
 

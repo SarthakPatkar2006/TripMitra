@@ -35,6 +35,7 @@ export async function fetchFoursquarePlaces({
     console.log("========================================\n");
 
     const response = await axios.get(BASE_URL, {
+      timeout: 8000,
       headers: {
         Authorization: `Bearer ${process.env.FOURSQUARE_API_KEY}`,
         "X-Places-Api-Version": "2025-06-17",

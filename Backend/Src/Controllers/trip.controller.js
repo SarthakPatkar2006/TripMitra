@@ -1,3 +1,5 @@
+import mongoose from "mongoose";
+import { resolveDestination } from "../Services/geocode.service.js";
 import Trip from "../Models/Trip.js";
 import TripMember from "../Models/TripMember.js";
 import Itinerary from "../Models/Itinerary.js";
@@ -5,6 +7,8 @@ import Activity from "../Models/Activity.js";
 import Invitation from "../Models/Invitation.js";
 import Expense from "../Models/Expense.js";
 import Notification from "../Models/Notification.js";
+import TripWallet from "../Models/TripWallet.js";
+import WalletTransaction from "../Models/WalletTransaction.js";
 
 const getUserId = (req) => req.user._id || req.user.id;
 
@@ -20,7 +24,8 @@ const validTripTypes = [
   "romantic",
   "family",
   "luxury",
-  "solo"
+  "solo",
+  "mix"
 ];
 const canAccessTrip = async (tripId, userId) => {
   const trip = await Trip.findById(tripId);
@@ -57,7 +62,9 @@ export const createTrip = async (req, res) => {
   travelStyle,
   transportPreference,
   accommodationType,
-  numberOfTravelers
+  numberOfTravelers,
+  accommodationAddress,
+  localMode
 } = req.body;
 
  if (
@@ -103,6 +110,25 @@ if (!validTripTypes.includes(tripType)) {
       });
     }
 
+    const travelers = Number(numberOfTravelers || 1);
+    if (!Number.isInteger(travelers) || travelers < 1 || travelers > 100 ||
+        (localMode && !["drive", "walk", "bicycle"].includes(localMode))) {
+      return res.status(400).json({ message: "Invalid group size or local travel mode." });
+    }
+    let accommodationLocation;
+    if (typeof accommodationAddress === "string" && accommodationAddress.trim()) {
+      try {
+        const resolved = await resolveDestination(accommodationAddress.trim());
+        if (!Number.isFinite(resolved.latitude) || !Number.isFinite(resolved.longitude) ||
+            ["city", "town", "village", "country", "state"].includes(resolved.result_type)) {
+          return res.status(400).json({ message: "Enter a specific accommodation address." });
+        }
+        accommodationLocation = { address: resolved.formatted, latitude: resolved.latitude, longitude: resolved.longitude };
+      } catch {
+        return res.status(400).json({ message: "Could not locate the accommodation address." });
+      }
+    }
+
    const newTrip = await Trip.create({
   title: title?.trim() || `${destination.trim()} Trip`,
   origin: origin.trim(),
@@ -116,7 +142,9 @@ if (!validTripTypes.includes(tripType)) {
   travelStyle: travelStyle || "balanced",
   transportPreference,
   accommodationType,
-  numberOfTravelers,
+  numberOfTravelers: travelers,
+  accommodationLocation,
+  localMode: localMode || "drive",
   owner: req.user._id
 });
 
@@ -287,16 +315,24 @@ export const deleteTrip = async (req, res) => {
       return res.status(403).json({ message: "Only the trip owner can delete this trip" });
     }
 
-    const itineraries = await Itinerary.find({ tripId: id });
-    const itineraryIds = itineraries.map((itinerary) => itinerary._id);
-
-    await Activity.deleteMany({ itineraryId: { $in: itineraryIds } });
-    await Itinerary.deleteMany({ tripId: id });
-    await TripMember.deleteMany({ tripId: id });
-    await Invitation.deleteMany({ tripId: id });
-    await Expense.deleteMany({ tripId: id });
-    await Notification.deleteMany({ tripId: id });
-    await trip.deleteOne();
+    const session = await mongoose.startSession();
+    try {
+      await session.withTransaction(async () => {
+        const itineraries = await Itinerary.find({ tripId: id }).session(session);
+        const itineraryIds = itineraries.map((itinerary) => itinerary._id);
+        await Activity.deleteMany({ itineraryId: { $in: itineraryIds } }, { session });
+        await Itinerary.deleteMany({ tripId: id }, { session });
+        await TripMember.deleteMany({ tripId: id }, { session });
+        await Invitation.deleteMany({ tripId: id }, { session });
+        await Expense.deleteMany({ tripId: id }, { session });
+        await TripWallet.deleteMany({ tripId: id }, { session });
+        await WalletTransaction.deleteMany({ tripId: id }, { session });
+        await Notification.deleteMany({ tripId: id }, { session });
+        await Trip.deleteOne({ _id: trip._id, owner: userId }, { session });
+      });
+    } finally {
+      await session.endSession();
+    }
 
     res.status(200).json({
       success: true,

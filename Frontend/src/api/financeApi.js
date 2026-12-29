@@ -9,10 +9,5 @@ export const getCategories = (tripId) =>
 export const getTimeline = (tripId) =>
   api.get(`/trips/${tripId}/finance/timeline`);
 
-export const getBudgetPrediction = (tripId) =>
-  api.get(`/trips/${tripId}/finance/prediction`);
-
 export const getSettlements = (tripId) =>
   api.get(`/trips/${tripId}/settlements`);
-export const getWallet = (tripId) =>
-  api.get(`/trips/${tripId}/wallet`);

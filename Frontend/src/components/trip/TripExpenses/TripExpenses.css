@@ -214,12 +214,7 @@
 
 }
 
-/* =========================================================
-   TABS
-   ✅ Updated: flex-wrap added so an extra tab (My Wallet) reflows
-   onto a new row instead of squeezing existing tabs or overflowing.
-   Gap increased to 12px per spec. Colors/radius/shadow unchanged.
-========================================================= */
+/* Expense tracker tabs */
 
 .expense-tabs{
 
@@ -293,16 +288,6 @@
     rgba(37,99,235,.22);
 
 }
-
-/* =========================================================
-   ✅ NEW: TAB CONTENT PANEL
-   Wrap each tab's rendered content in <div className="te-panel">
-   in TripExpenses.jsx to pick up this spacing + fade/slide-in
-   animation on every tab switch, including My Wallet. Does not
-   affect Overview/Expenses/Analytics/Settlements internals — this
-   only controls the outer spacing/animation of whichever content
-   sits inside it.
-========================================================= */
 
 .te-panel {
     margin-top: 24px;
@@ -826,3 +811,5 @@ grid-template-columns:1fr;
 }
 
 }
+.expense-confirm-backdrop{position:fixed;z-index:1500;inset:0;display:grid;place-items:center;padding:20px;background:#10261f88;backdrop-filter:blur(5px)}.expense-confirm{width:min(420px,100%);padding:26px;border-radius:18px;background:#fff;box-shadow:0 24px 80px #071a1460;color:#26362d}.expense-confirm h2{margin:0 0 8px;font-size:20px;letter-spacing:-.03em}.expense-confirm p{margin:0;color:#65746b;font-size:14px;line-height:1.55}.expense-confirm .expense-confirm-error{margin-top:10px;color:#a23e35}.expense-confirm>div{display:flex;justify-content:flex-end;gap:9px;margin-top:22px}.expense-confirm button{border:1px solid #dbe4de;border-radius:9px;background:#fff;padding:10px 13px;color:#405148;font:inherit;font-size:12px;font-weight:700;cursor:pointer}.expense-confirm button.danger{background:#b33d35;border-color:#b33d35;color:#fff}.expense-confirm button:disabled{opacity:.6;cursor:wait}
+.expense-load-error{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:12px 0;padding:13px 15px;border:1px solid #f0c8c2;border-radius:11px;background:#fff6f4;color:#8b3d34;font-size:13px}.expense-load-error button{border:0;background:transparent;color:#813a31;font:inherit;font-weight:750;cursor:pointer}

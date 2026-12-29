@@ -3,18 +3,14 @@ import { Router } from "express";
 import {
   getTripItinerary,
   getRecommendations,
-  createAITrip,
-  getPlaceSummary,
-  replanTripDay,
-  handleCopilotMessage,
-  addCopilotSuggestion,
+  generateRoutePlan,
+  replanTripDayRoute,
 
 } from "../Controllers/planner.controller.js";
 
 import {
   protect,
 } from "../Middlewares/auth.middleware.js";
-
 const router = Router();
 
 router.get(
@@ -24,33 +20,15 @@ router.get(
 );
 
 router.post(
-  "/:id/create-ai-trip",
+  "/:id/generate-itinerary",
   protect,
-  createAITrip
+  generateRoutePlan
 );
 
 router.post(
-  "/:id/replan",
+  "/:id/replan-day-route",
   protect,
-  replanTripDay
-);
-
-router.post(
-  "/place-summary",
-  protect,
-  getPlaceSummary
-);
-
-router.post(
-  "/:id/copilot",
-  protect,
-  handleCopilotMessage
-);
-
-router.post(
-  "/:id/add-suggestion",
-  protect,
-  addCopilotSuggestion
+  replanTripDayRoute
 );
 // router.post(
 //   "/:id/optimize-selected-places",

@@ -3,15 +3,17 @@ import TripMember from "../Models/TripMember.js";
 import Itinerary from "../Models/Itinerary.js";
 import Activity from "../Models/Activity.js";
 import mongoose from "mongoose";
-import { resolveDestination } from "../Services/geocode.service.js";
+import { resolveDestination, resolveGeoapifyAddress } from "../Services/geocode.service.js";
 import { deduplicatePlaces } from "../Services/deduplicate.service.js";
 import { rankPlaces, getMostSpecificCategory } from "../Services/ranking.service.js";
+import { prepareRecommendations } from "../Services/personalizeRecommendations.service.js";
+import { getPuneDemoRecommendations, isPuneDestination } from "../Services/puneDemoRecommendations.service.js";
+import { cleanPlaceText, reviewSelectedPlaces } from "../Services/placeSuitability.mjs";
+import { searchTripPlaces } from "../Services/directPlaceSearch.service.js";
 import axios from "axios"; // used for the Python optimizer call
 import { filterPlaces } from "../Services/plannerFilter.service.js";
 import { generatePlaceSummary } from "../Services/aiSummary.service.js";
-import { estimateCost } from "../Services/costEstimator.service.js";
 import { estimateDuration } from "../Services/durationEstimator.service.js";
-import { getPlaceImage } from "../Services/image.service.js";
 import {
   extractAIReplanIntent,
   extractAICopilotIntent,
@@ -102,6 +104,32 @@ const resolveAndPersistTripLocations = async (trip) => {
 
   let changed = false;
 
+  // Fixed coordinates keep the Mumbai → Pune demo independent of geocoding
+  // requests. Other routes retain the existing live geocoder flow.
+  const isMumbaiPuneDemo = isPuneDestination(trip.destination) && /^mumbai$/i.test(String(trip.origin || "").trim());
+  if (!originLocation && isMumbaiPuneDemo) {
+    trip.originLocation = {
+      formattedAddress: "Mumbai, Maharashtra, India",
+      latitude: 19.076,
+      longitude: 72.8777,
+      provider: "TripMitra static demo",
+      resolvedAt: new Date(),
+    };
+    originLocation = trip.originLocation;
+    changed = true;
+  }
+  if (!destinationLocation && isPuneDestination(trip.destination)) {
+    trip.destinationLocation = {
+      formattedAddress: "Pune, Maharashtra, India",
+      latitude: 18.5204,
+      longitude: 73.8567,
+      provider: "TripMitra static demo",
+      resolvedAt: new Date(),
+    };
+    destinationLocation = trip.destinationLocation;
+    changed = true;
+  }
+
   if (!originLocation) {
     const resolvedOrigin = await resolveDestination(trip.origin);
 
@@ -118,7 +146,7 @@ const resolveAndPersistTripLocations = async (trip) => {
         trip.origin,
       latitude: Number(resolvedOrigin.latitude),
       longitude: Number(resolvedOrigin.longitude),
-      provider: resolvedOrigin.provider || "Nominatim",
+      provider: resolvedOrigin.provider || "Geoapify",
       resolvedAt: new Date(),
     };
 
@@ -142,7 +170,7 @@ const resolveAndPersistTripLocations = async (trip) => {
         trip.destination,
       latitude: Number(resolvedDestination.latitude),
       longitude: Number(resolvedDestination.longitude),
-      provider: resolvedDestination.provider || "Nominatim",
+      provider: resolvedDestination.provider || "Geoapify",
       resolvedAt: new Date(),
     };
 
@@ -287,7 +315,7 @@ const buildOptimizationMetadata = (generatedPlan) => {
         summary.totalTravelMinutes || 0
       ),
 
-    budgetViolation: 0,
+    budgetViolation: Number(summary.budgetOverrun || 0),
 
     overloadMinutes: 0,
 
@@ -498,7 +526,7 @@ const buildLockedActivityPayload = (
 });
 
 const sanitizeOptimizerAttraction = (place) => ({
-  name: String(place.name || "").trim(),
+  name: cleanPlaceText(String(place.name || "")),
 
   category:
     place.category || null,
@@ -508,16 +536,10 @@ const sanitizeOptimizerAttraction = (place) => ({
       ? place.categories
       : [],
 
-  average_cost:
-    Number(
-      place.average_cost ??
-      place.estimatedCost ??
-      estimateCost(place.categories || [])
-    ) || 0,
-
   estimated_duration:
     Number(
       place.estimated_duration ??
+      place.estimatedDurationMinutes ??
       place.estimatedDuration ??
       estimateDuration(place.categories || [])
     ) || 60,
@@ -539,15 +561,15 @@ const sanitizeOptimizerAttraction = (place) => ({
     Number(place.score || 0),
 
   formatted:
-    place.formatted ||
-    place.address ||
-    null,
+    cleanPlaceText(place.formatted || place.address || "") || null,
 
   latitude:
     Number(place.latitude),
 
   longitude:
     Number(place.longitude),
+
+  opening_hours_by_weekday: place.openingHoursByWeekday || null,
 
   opening_time:
     normalizeOptimizerTime(
@@ -724,778 +746,167 @@ export const getPlaceSummary = async (req, res) => {
   }
 };
 
-export const createAITrip = async (req, res) => {
+export const generateRoutePlan = async (req, res) => {
+  const session = await mongoose.startSession();
   try {
     const { id } = req.params;
-    const { selectedPlaces = [] } = req.body;
+    const selectedPlaces = req.body?.selectedPlaces;
     const userId = getUserId(req);
-
     const trip = await Trip.findById(id);
-
-    if (!trip) {
-      return res.status(404).json({
-        success: false,
-        message: "Trip not found",
-      });
+    if (!trip) return res.status(404).json({ success: false, message: "Trip not found." });
+    if (!await userCanAccessTrip(trip, userId)) {
+      return res.status(403).json({ success: false, message: "You are not authorized to build this route." });
+    }
+    if (!Array.isArray(selectedPlaces) || selectedPlaces.length < 1 || selectedPlaces.length > 40) {
+      return res.status(400).json({ success: false, message: "Select between 1 and 40 places for the route." });
     }
 
-    const hasAccess = await userCanAccessTrip(trip, userId);
-
-    if (!hasAccess) {
-      return res.status(403).json({
-        success: false,
-        message: "You are not authorized to generate this itinerary",
-      });
-    }
-
-    if (!Array.isArray(selectedPlaces) || selectedPlaces.length === 0) {
-      return res.status(400).json({
-        success: false,
-        message:
-          "Select at least one recommended place before generating the optimized trip.",
-      });
-    }
-
-    const locations =
-      await resolveAndPersistTripLocations(trip);
-
-    const originLat =
-      locations.origin.latitude;
-
-    const originLon =
-      locations.origin.longitude;
-
-   
-
-    const startDate = new Date(trip.startDate);
-    const endDate = new Date(trip.endDate);
-
-    const totalDays =
-      Math.ceil(
-        (endDate - startDate) /
-          (1000 * 60 * 60 * 24)
-      ) + 1;
-
-    if (
-      !Number.isInteger(totalDays) ||
-      totalDays < 1
-    ) {
-      return res.status(400).json({
-        success: false,
-        message: "Trip dates are invalid.",
-      });
-    }
-
-    /*
-     * Selected-place-first architecture:
-     * recommendations are generated separately around the destination;
-     * this endpoint optimizes only places explicitly selected by the user.
-     */
-    const realAttractions =
-      selectedPlaces
-        .map(sanitizeOptimizerAttraction)
-        .filter(
-          (place) =>
-            place.name &&
-            Number.isFinite(place.latitude) &&
-            Number.isFinite(place.longitude)
-        );
-
-    if (!realAttractions.length) {
-      return res.status(400).json({
-        success: false,
-        message:
-          "None of the selected places contain valid names and coordinates.",
-      });
-    }
-
-    /*
-     * De-duplicate selected POIs without re-running recommendation ranking.
-     */
-    const selectedByKey = new Map();
-
-    for (const place of realAttractions) {
-      const key =
-        `${place.name.toLowerCase().trim()}_` +
-        `${place.latitude.toFixed(5)}_` +
-        `${place.longitude.toFixed(5)}`;
-
-      if (!selectedByKey.has(key)) {
-        selectedByKey.set(key, place);
+    const deduplicated = new Map();
+    const invalidPlaces = [];
+    for (const source of selectedPlaces) {
+      if (!source || typeof source !== "object") {
+        invalidPlaces.push("A selected place has invalid data.");
+        continue;
       }
+      const place = sanitizeOptimizerAttraction(source);
+      place.latitude = Number(source.latitude);
+      place.longitude = Number(source.longitude);
+      place.source = source.sourceLabel === "Pune demo pick" ? "TripMitra" : "Geoapify";
+      if (!place.name || !Number.isFinite(place.latitude) || !Number.isFinite(place.longitude) ||
+          Math.abs(place.latitude) > 90 || Math.abs(place.longitude) > 180) {
+        invalidPlaces.push(String(source.name || "An unnamed selected place"));
+        continue;
+      }
+      const key = `${place.name.toLowerCase().trim()}_${place.latitude.toFixed(5)}_${place.longitude.toFixed(5)}`;
+      if (!deduplicated.has(key)) deduplicated.set(key, place);
+    }
+    if (invalidPlaces.length) {
+      return res.status(422).json({
+        success: false,
+        message: `These selected places are missing valid coordinates: ${[...new Set(invalidPlaces)].join(", ")}. Re-select a place result with a mapped location.`,
+      });
+    }
+    const places = [...deduplicated.values()];
+    if (!places.length) return res.status(400).json({ success: false, message: "Selected places need valid coordinates." });
+
+    const locations = await resolveAndPersistTripLocations(trip);
+    const start = hasValidCoordinates(trip.accommodationLocation)
+      ? { latitude: Number(trip.accommodationLocation.latitude), longitude: Number(trip.accommodationLocation.longitude), formattedAddress: trip.accommodationLocation.address }
+      : locations.destination;
+    const engineUrl = (process.env.OPTIMIZER_URL || "http://localhost:8000/generate-plan")
+      .replace(/\/(generate-plan|health|reorder-day)\/?$/, "").replace(/\/$/, "") + "/reorder-day";
+
+    let route;
+    try {
+      const response = await axios.post(engineUrl, {
+        start_latitude: start.latitude,
+        start_longitude: start.longitude,
+        start_label: start.formattedAddress || "Destination center",
+        local_mode: trip.localMode || "drive",
+        static_pune_demo: isPuneDestination(trip.destination),
+        stops: places.map((place, index) => ({
+          stop_id: String(index),
+          name: place.name,
+          formatted: place.formatted || "",
+          category: place.category,
+          categories: place.categories,
+          latitude: place.latitude,
+          longitude: place.longitude,
+          estimated_duration: place.estimated_duration,
+          must_visit: true,
+        })),
+      }, { timeout: 45000 });
+      route = response.data?.route;
+    } catch (error) {
+      const detail = error.response?.data?.detail;
+      return res.status(error.response?.status || 503).json({
+        success: false,
+        message: (typeof detail === "string" ? detail : detail?.message) || "Could not order the selected places. Please try again.",
+      });
+    }
+    const returnedStops = Array.isArray(route?.stops) ? route.stops : [];
+    const routeStopIds = new Set(returnedStops.map((stop) => String(stop.stopId)));
+    if (!route || !Array.isArray(route.stops) || route.stops.length !== places.length ||
+        routeStopIds.size !== places.length || route.stops.some((stop) => !places[Number(stop.stopId)])) {
+      return res.status(502).json({ success: false, message: "The route engine did not return every selected place." });
     }
 
-    const optimizerAttractions =
-      [...selectedByKey.values()];
-
-    const pythonPayload = {
-      preferences: {
-        max_budget: Number(trip.budget || 0),
-        interests: trip.tripType
-          ? [trip.tripType]
-          : [],
+    const routeProvider = route.matrix?.provider || "unknown";
+    const dayNumber = 1;
+    const startDate = new Date(trip.startDate);
+    const itineraryData = {
+      tripId: trip._id,
+      dayNumber,
+      date: startDate,
+      summary: "One ordered sightseeing route. Stops are not split into days or scheduled by time.",
+      startLocation: { address: start.formattedAddress || "Destination center", latitude: start.latitude, longitude: start.longitude },
+      routeGeometry: route.geometry || null,
+      distanceKm: Number(route.distanceKm || 0),
+      travelMinutes: Number(route.drivingMinutes || 0),
+      routeProvider,
+      routeAlgorithm: "nearest_neighbor_2opt",
+    };
+    const activityDocs = route.stops.map((stop) => {
+      const original = places[Number(stop.stopId)];
+      const category = original.category || original.categories?.[0] || "attraction";
+      return {
+        title: original.name,
+        normalizedTitle: normalizeTitle(original.name),
+        category: String(category).replace(/\./g, " > "),
+        location: original.formatted || `${original.latitude.toFixed(5)}, ${original.longitude.toFixed(5)}`,
+        coordinates: { latitude: original.latitude, longitude: original.longitude },
+        description: original.categories?.length ? `Category: ${original.categories.join(" > ")}.` : "",
+        routeOrder: Number(stop.sequence),
+        estimatedDuration: Number(stop.estimatedDurationMinutes || original.estimated_duration || 60),
+        legDistanceKm: Number(stop.legDistanceKm || 0),
+        legTravelMinutes: Number(stop.legTravelMinutes || 0),
+        source: original.source || "Geoapify",
+      };
+    });
+    const tripSummary = {
+      routeOnly: true,
+      selectedPlaces: places.length,
+      scheduledPlaces: route.stops.length,
+      totalDays: 1,
+      matrixProvider: routeProvider,
+      intercityTransferSeparate: true,
+      hotelAnchored: Boolean(trip.accommodationLocation?.latitude != null),
+      qualityDiagnostics: {
+        matrixProvider: routeProvider,
+        staticEstimate: routeProvider === "static_pune_demo" || routeProvider === "tripmitra_haversine_estimate",
+        fallbackUsed: Boolean(route.matrix?.fallbackUsed),
+        distanceBasis: route.matrix?.distanceBasis || (routeProvider === "geoapify" ? "road_network_estimate" : "static_estimate"),
       },
-
-      attractions:
-        optimizerAttractions,
-
-      /*
-       * Critical distinction:
-       * actual trip origin is matrix node 0.
-       * For Nashik -> Pune, these are Nashik coordinates.
-       */
-      start_latitude:
-        originLat,
-
-      start_longitude:
-        originLon,
-
-      total_days:
-        totalDays,
-
-      daily_time_limit:
-        getDailyTimeLimit(
-          trip.travelStyle
-        ),
-
-      day_start_time:
-        "09:00",
-
-      day_end_time:
-        "20:00",
+      unscheduledPlaceNames: [],
     };
 
-    const engineUrl =
-      process.env.OPTIMIZER_URL ||
-      "http://localhost:8000/generate-plan";
-
-    let generatedPlan;
-
-    try {
-      const pythonResponse =
-        await axios.post(
-          engineUrl,
-          pythonPayload,
-          {
-            timeout: 45000,
-          }
-        );
-
-      generatedPlan =
-        pythonResponse.data;
-    } catch (engineError) {
-      console.error(
-        "Python optimizer error:",
-        engineError.response?.data ||
-        engineError.message
-      );
-
-      /*
-       * No sequential slicing fallback.
-       * Saving a fake "optimized" itinerary would violate the new engine contract.
-       */
-      return res.status(503).json({
-        success: false,
-        message:
-          "Trip optimization engine is temporarily unavailable. Existing itinerary was not changed.",
-      });
-    }
-
-    if (
-      !generatedPlan ||
-      !Array.isArray(generatedPlan.days) ||
-      generatedPlan.days.length === 0
-    ) {
-      return res.status(502).json({
-        success: false,
-        message:
-          "Trip optimizer returned an empty plan. Existing itinerary was not changed.",
-      });
-    }
-const totalOptimizedPlaces =
-  generatedPlan.days.reduce(
-    (total, day) => {
-      const route =
-        Array.isArray(day.route)
-          ? day.route
-          : [];
-
-      return total + route.length;
-    },
-    0
-  );
-
-if (totalOptimizedPlaces === 0) {
-  return res.status(502).json({
-    success: false,
-    message:
-      "Trip optimizer could not produce a feasible itinerary. Existing itinerary was not changed.",
-  });
-}
-    /*
-     * Validate the complete optimizer response before touching MongoDB.
-     */
-    for (const dayData of generatedPlan.days) {
-      if (
-        !Number.isInteger(Number(dayData.dayNumber)) ||
-        !Array.isArray(dayData.route)
-      ) {
-        return res.status(502).json({
-          success: false,
-          message:
-            "Trip optimizer returned an invalid day structure. Existing itinerary was not changed.",
-        });
-      }
-const malformedPlace =
-  dayData.route.find(
-    (place) =>
-      !place ||
-      typeof place.name !== "string" ||
-      !place.name.trim() ||
-      !Number.isFinite(
-        Number(place.latitude)
-      ) ||
-      !Number.isFinite(
-        Number(place.longitude)
-      ) ||
-      !normalizeOptimizerTime(
-        place.startTime
-      ) ||
-      !normalizeOptimizerTime(
-        place.endTime
-      )
-  );
-    
-      if (malformedPlace) {
-        return res.status(502).json({
-          success: false,
-          message:
-            "Trip optimizer returned malformed route data. Existing itinerary was not changed.",
-        });
-      }
-    }
-const receivedDayNumbers =
-  generatedPlan.days.map(
-    (day) => Number(day.dayNumber)
-  );
-
-const uniqueDayNumbers =
-  new Set(receivedDayNumbers);
-
-const hasInvalidDayNumber =
-  receivedDayNumbers.some(
-    (dayNumber) =>
-      !Number.isInteger(dayNumber) ||
-      dayNumber < 1 ||
-      dayNumber > totalDays
-  );
-
-if (
-  hasInvalidDayNumber ||
-  uniqueDayNumbers.size !==
-    receivedDayNumbers.length
-) {
-  return res.status(502).json({
-    success: false,
-    message:
-      "Trip optimizer returned duplicate or out-of-range day numbers. Existing itinerary was not changed.",
-  });
-}
-
-if (
-  generatedPlan.days.length !== totalDays
-) {
-  return res.status(502).json({
-    success: false,
-    message:
-      "Trip optimizer returned an incomplete day plan. Existing itinerary was not changed.",
-  });
-}
-    const itineraryDocs = [];
-    const activityDocsByDay = [];
-
-    for (const dayData of generatedPlan.days) {
-      const dayNumber =
-        Number(dayData.dayNumber);
-
-      const currentDayDate =
-        new Date(trip.startDate);
-
-      currentDayDate.setDate(
-        currentDayDate.getDate() +
-        (dayNumber - 1)
-      );
-
-      const itineraryId =
-        new mongoose.Types.ObjectId();
-
-      itineraryDocs.push({
-        _id: itineraryId,
-        tripId: trip._id,
-        dayNumber,
-        date: currentDayDate,
-      });
-
-      const dayActivityDocs = [];
-
-      /*
-       * Do NOT call any local time-slot simulation here.
-       * Python already performed forward schedule simulation.
-       * Recalculating in Node would destroy road-time/time-window optimization.
-       */
-      for (const place of dayData.route) {
-        const latitude =
-          Number(place.latitude);
-
-        const longitude =
-          Number(place.longitude);
-
-        const duration =
-          Math.max(
-            15,
-            Math.min(
-              Number(
-                place.estimated_duration ??
-                place.estimatedDuration
-              ) || 60,
-              480
-            )
-          );
-
-        const startTime =
-          getRouteStartTime(place);
-
-        const endTime =
-          startTime
-            ? getRouteEndTime(
-                place,
-                startTime,
-                duration
-              )
-            : null;
-
-        if (!startTime || !endTime) {
-          return res.status(502).json({
-            success: false,
-            message:
-              `Trip optimizer did not provide a valid schedule for ${place.name}. Existing itinerary was not changed.`,
-          });
-        }
-
-        const specificCategory =
-          getMostSpecificCategory(
-            place.categories ||
-            [place.category].filter(Boolean)
-          );
-
-        const friendlyCategory =
-          specificCategory
-                      ? specificCategory
-                .split(".")
-                .pop()
-                .replaceAll("_", " ")
-            : place.category ||
-              "attraction";
-
-        dayActivityDocs.push({
-          itineraryId,
-
-          title:
-            place.name.trim(),
-
-          normalizedTitle:
-            normalizeTitle(place.name),
-
-          category:
-            friendlyCategory,
-
-          location:
-            place.formatted ??
-            `${latitude.toFixed(4)}, ${longitude.toFixed(4)}`,
-
-          coordinates: {
-            latitude,
-            longitude,
-          },
-
-          description:
-            `Optimized visit: ${duration} min. ` +
-            `Category: ${
-              specificCategory
-                ? specificCategory.replace(/\./g, " > ")
-                : friendlyCategory
-            }.`,
-
-          startTime,
-          endTime,
-
-          estimatedCost:
-            Number(
-              place.average_cost ??
-              place.estimatedCost ??
-              0
-            ) || 0,
-
-          estimatedDuration:
-            duration,
-
-          rating:
-            Number(place.rating || 0),
-
-          source:
-            place.source ||
-            "Geoapify",
-
-          notes:
-            [
-              Number.isFinite(
-                Number(
-                  place.distanceFromPreviousKm ??
-                  place.distance_from_previous_km
-                )
-              )
-                ? `Previous leg: ${Number(
-                    place.distanceFromPreviousKm ??
-                    place.distance_from_previous_km
-                  ).toFixed(2)} km`
-                : null,
-
-              Number.isFinite(
-                Number(
-                  place.travelTimeFromPreviousMinutes ??
-                  place.travel_time_from_previous_minutes
-                )
-              )
-                ? `${Math.round(
-                    Number(
-                      place.travelTimeFromPreviousMinutes ??
-                      place.travel_time_from_previous_minutes
-                    )
-                  )} min travel`
-                : null,
-            ]
-              .filter(Boolean)
-              .join("; "),
-        });
-      }
-
-      activityDocsByDay.push(
-        dayActivityDocs
-      );
-    }
-
-    const optimizationMetadata =
-      buildOptimizationMetadata(
-        generatedPlan
-      );
-
-    const generatedSummary =
-      generatedPlan.tripSummary || {};
-
-  const normalizedTripSummary = {
-  totalDays,
-
-  attractionsCovered:
-    Number(
-      generatedSummary.scheduledPlaces ??
-      totalOptimizedPlaces
-    ) || 0,
-
-  totalEstimatedCost:
-    optimizerAttractions.reduce(
-      (sum, place) =>
-        sum +
-        Number(
-          place.average_cost || 0
-        ),
-      0
-    ),
-
-  tripType:
-    String(
-      trip.tripType || ""
-    ),
-
-  effectiveBudget:
-    Number(
-      trip.budget || 0
-    ),
-
-  effectiveDailyTimeLimit:
-    getDailyTimeLimit(
-      trip.travelStyle
-    ),
-
-  originAware:
-    true,
-
-  selectedPlaces:
-    Number(
-      generatedSummary.selectedPlaces ??
-      optimizerAttractions.length
-    ),
-
-  scheduledPlaces:
-    Number(
-      generatedSummary.scheduledPlaces ??
-      totalOptimizedPlaces
-    ),
-
-  unscheduledPlaces:
-    Number(
-      generatedSummary.unscheduledPlaces ??
-      0
-    ),
-
-  totalDistanceKm:
-    Number(
-      generatedSummary.totalDistanceKm ??
-      0
-    ),
-
-  totalTravelMinutes:
-    Number(
-      generatedSummary.totalTravelMinutes ??
-      0
-    ),
-
-  totalWaitMinutes:
-    Number(
-      generatedSummary.totalWaitMinutes ??
-      0
-    ),
-
-  initialRouteDistanceKm:
-    Number(
-      generatedSummary.initialRouteDistanceKm ??
-      0
-    ),
-
-  optimizedRouteDistanceKm:
-    Number(
-      generatedSummary.optimizedRouteDistanceKm ??
-      0
-    ),
-
-  distanceReducedKm:
-    Number(
-      generatedSummary.distanceReducedKm ??
-      0
-    ),
-
-  improvementPercent:
-    Number(
-      generatedSummary.improvementPercent ??
-      0
-    ),
-};
-
-    const session =
-      await mongoose.startSession();
-
-    let finalItinerary = [];
-
-    try {
-      await session.withTransaction(
-        async () => {
-          const oldItineraryIds = (
-            await Itinerary.find(
-              {
-                tripId:
-                  trip._id,
-              },
-              {
-                _id: 1,
-              }
-            ).session(session)
-          ).map(
-            (day) =>
-              day._id
-          );
-
-          if (
-            oldItineraryIds.length
-          ) {
-            await Activity.deleteMany(
-              {
-                itineraryId: {
-                  $in:
-                    oldItineraryIds,
-                },
-              },
-              {
-                session,
-              }
-            );
-
-            await Itinerary.deleteMany(
-              {
-                tripId:
-                  trip._id,
-              },
-              {
-                session,
-              }
-            );
-          }
-
-          await Itinerary.insertMany(
-            itineraryDocs,
-            {
-              session,
-            }
-          );
-
-          const allActivityDocs =
-            activityDocsByDay.flat();
-
-          const insertedActivities =
-            allActivityDocs.length
-              ? await Activity.insertMany(
-                  allActivityDocs,
-                  {
-                    session,
-                  }
-                )
-              : [];
-
-          const activitiesByItineraryId =
-            new Map();
-
-          for (
-            const activity of
-            insertedActivities
-          ) {
-            const key =
-              activity.itineraryId.toString();
-
-            if (
-              !activitiesByItineraryId.has(
-                key
-              )
-            ) {
-              activitiesByItineraryId.set(
-                key,
-                []
-              );
-            }
-
-            activitiesByItineraryId
-              .get(key)
-              .push(activity);
-          }
-
-          finalItinerary =
-            itineraryDocs.map(
-              (day) => ({
-                ...day,
-
-                activities:
-                  activitiesByItineraryId.get(
-                    day._id.toString()
-                  ) || [],
-              })
-            );
-
-          await Trip.findByIdAndUpdate(
-            trip._id,
-            {
-              aiGenerated:
-                true,
-
-              plannerVersion:
-                "v3",
-
-              tripSummary:
-                normalizedTripSummary,
-
-              optimizationMetadata,
-
-              aiScore:
-  Number(
-    generatedPlan?.tripSummary
-      ?.improvementPercent ??
-    optimizationMetadata
-      .improvementPercent ??
-    0
-  ),
-            },
-            {
-              session,
-            }
-          );
-        }
-      );
-    } catch (transactionError) {
-      console.error(
-        "AI trip creation transaction failed:",
-        transactionError
-      );
-
-      return res.status(500).json({
-        success: false,
-        message:
-          "Failed to save the optimized itinerary. Existing itinerary was not changed.",
-      });
-    } finally {
-      await session.endSession();
-    }
-return res.status(201).json({
-  success: true,
-
-  message:
-    "Optimized trip created successfully.",
-
-  tripId:
-    trip._id,
-
-  origin: {
-    name:
-      trip.origin,
-
-    ...locations.origin,
-  },
-
-  destination: {
-    name:
-      trip.destination,
-
-    ...locations.destination,
-  },
-
-  optimization:
-    generatedPlan.optimization ||
-    null,
-
-  tripSummary:
-    normalizedTripSummary,
-
-  unscheduledPlaces:
-    Array.isArray(
-      generatedPlan.unscheduledPlaces
-    )
-      ? generatedPlan.unscheduledPlaces
-      : [],
-
-  days:
-    finalItinerary,
-});}
-     catch (error) {
-    console.error(
-      "Planner Engine Error:",
-      error
-    );
-
-    return res
-      .status(
-        error.statusCode || 500
-      )
-      .json({
-        success: false,
-        message:
-          error.message ||
-          "Itinerary generation failed",
-      });
+    await session.withTransaction(async () => {
+      const existingDays = await Itinerary.find({ tripId: trip._id }).session(session);
+      const existingIds = existingDays.map((day) => day._id);
+      if (existingIds.length) await Activity.deleteMany({ itineraryId: { $in: existingIds } }, { session });
+      await Itinerary.deleteMany({ tripId: trip._id }, { session });
+      const [day] = await Itinerary.create([itineraryData], { session });
+      await Activity.insertMany(activityDocs.map((activity) => ({ ...activity, itineraryId: day._id })), { session });
+      trip.tripSummary = tripSummary;
+      await trip.save({ session });
+    });
+
+    const days = await Itinerary.find({ tripId: trip._id }).sort({ dayNumber: 1 }).lean();
+    const activities = await Activity.find({ itineraryId: { $in: days.map((day) => day._id) } }).sort({ routeOrder: 1 }).lean();
+    const activitiesByDay = new Map(days.map((day) => [String(day._id), []]));
+    for (const activity of activities) activitiesByDay.get(String(activity.itineraryId))?.push(activity);
+    return res.status(201).json({
+      success: true,
+      message: "Ordered route created.",
+      routeOnly: true,
+      tripSummary,
+      days: days.map((day) => ({ ...day, activities: activitiesByDay.get(String(day._id)) || [] })),
+    });
+  } catch (error) {
+    console.error("Route generation error:", error.message);
+    return res.status(error.statusCode || 500).json({ success: false, message: error.message || "Could not build the route." });
+  } finally {
+    await session.endSession();
   }
 };
 
@@ -1580,106 +991,22 @@ export const getRecommendations = async (req, res) => {
     const radius =
       getSearchRadius(totalDays);
 
-    const retrievalResult =
-      await fetchHybridCandidatePlaces({
-        latitude: cityLat,
-        longitude: cityLon,
-        tripType: trip.tripType,
-        radius,
-      });
-
-    const rawPlaces =
-      Array.isArray(retrievalResult)
-        ? retrievalResult
-        : Array.isArray(
-            retrievalResult?.places
-          )
-          ? retrievalResult.places
-          : [];
-
-    if (rawPlaces.length === 0) {
-      return res.status(200).json({
-        success: true,
-        destination:
-          trip.destination,
-        tripType:
-          trip.tripType,
-        totalDays,
-        count: 0,
-        recommendations: [],
+    const isPuneDemo = isPuneDestination(trip.destination);
+    const curatedPlaces = isPuneDemo ? getPuneDemoRecommendations(trip.tripType) : [];
+    let livePlaces = [];
+    // Pune stays entirely on its fixed demo catalog. Other destinations use
+    // live discovery through Geoapify (with the existing provider fallback).
+    if (!isPuneDemo) {
+      livePlaces = await searchTripPlaces({
+        latitude: cityLat, longitude: cityLon, tripType: trip.tripType, radius,
       });
     }
-
-    const deduplicated =
-      deduplicatePlaces(rawPlaces);
-
-    const filtered =
-      filterPlaces(
-        deduplicated,
-        trip.tripType
-      );
-
-    const ranked =
-      rankPlaces(
-        filtered,
-        cityLat,
-        cityLon,
-        trip.tripType
-      );
-
-    const recommendations =
-      await Promise.all(
-        ranked.map(
-          async (place) => {
-            const image =
-              await getPlaceImage(
-                place.name
-              );
-
-            const rawEstimatedCost =
-              Number(
-                place.average_cost ??
-                estimateCost(
-                  place.categories || []
-                )
-              );
-
-            const rawEstimatedDuration =
-              Number(
-                place.estimated_duration ??
-                estimateDuration(
-                  place.categories || []
-                )
-              );
-
-            return {
-              ...place,
-
-              image,
-
-              estimatedCost:
-                Number.isFinite(
-                  rawEstimatedCost
-                )
-                  ? Math.max(
-                      0,
-                      rawEstimatedCost
-                    )
-                  : 0,
-
-              estimatedDuration:
-                Number.isFinite(
-                  rawEstimatedDuration
-                )
-                  ? Math.max(
-                      15,
-                      rawEstimatedDuration
-                    )
-                  : 60,
-            };
-          }
-        )
-      );
+    const recommendations = prepareRecommendations([...curatedPlaces, ...livePlaces], {
+      tripType: trip.tripType, totalDays,
+      travelStyle: trip.travelStyle,
+      destination: { latitude: cityLat, longitude: cityLon }, origin: locations.origin,
+    }).sort((a, b) => Number(Boolean(b.sourceLabel)) - Number(Boolean(a.sourceLabel)))
+      .slice(0, trip.tripType === "mix" && isPuneDemo ? 40 : 10);
 
     return res.status(200).json({
       success: true,
@@ -1691,6 +1018,8 @@ export const getRecommendations = async (req, res) => {
         trip.tripType,
 
       totalDays,
+
+      recommendationSource: isPuneDemo ? "static_pune_catalog" : "live_places",
 
       count:
         recommendations.length,
@@ -1711,6 +1040,101 @@ export const getRecommendations = async (req, res) => {
         error.message ||
         "Failed to fetch recommendations",
     });
+  }
+};
+
+export const replanTripDayRoute = async (req, res) => {
+  const session = await mongoose.startSession();
+  try {
+    const { id } = req.params;
+    const dayNumber = Number(req.body?.dayNumber);
+    const address = String(req.body?.startAddress || "").trim();
+    if (!Number.isInteger(dayNumber) || dayNumber < 1 || address.length < 3 || address.length > 300) {
+      return res.status(400).json({ success: false, message: "Choose a valid day and enter its starting address." });
+    }
+    const trip = await Trip.findById(id);
+    if (!trip) return res.status(404).json({ success: false, message: "Trip not found." });
+    if (!await userCanAccessTrip(trip, getUserId(req))) {
+      return res.status(403).json({ success: false, message: "You are not authorized to update this trip." });
+    }
+    const day = await Itinerary.findOne({ tripId: trip._id, dayNumber });
+    if (!day) return res.status(404).json({ success: false, message: "That itinerary day was not found." });
+    const activities = await Activity.find({ itineraryId: day._id }).sort({ routeOrder: 1, startTime: 1 });
+    if (!activities.length) return res.status(422).json({ success: false, message: "Add at least one stop to this day before re-routing it." });
+    if (activities.some((activity) => !hasValidCoordinates(activity.coordinates))) {
+      return res.status(422).json({ success: false, message: "Every stop on this day needs coordinates before it can be re-routed." });
+    }
+
+    const start = await resolveGeoapifyAddress(address);
+    const engineUrl = (process.env.OPTIMIZER_URL || "http://localhost:8000/generate-plan")
+      .replace(/\/(generate-plan|health|reorder-day)\/?$/, "").replace(/\/$/, "") + "/reorder-day";
+    let result;
+    try {
+      const response = await axios.post(engineUrl, {
+        start_latitude: start.latitude,
+        start_longitude: start.longitude,
+        start_label: start.formatted,
+        local_mode: trip.localMode || "drive",
+        static_pune_demo: isPuneDestination(trip.destination),
+        stops: activities.map((activity) => ({
+          stop_id: activity._id.toString(),
+          name: activity.title,
+          formatted: activity.location,
+          latitude: Number(activity.coordinates.latitude),
+          longitude: Number(activity.coordinates.longitude),
+          estimated_duration: Number(activity.estimatedDuration || 60),
+          must_visit: true,
+        })),
+      }, { timeout: 45000 });
+      result = response.data?.route;
+    } catch (error) {
+      const detail = error.response?.data?.detail;
+      const message = typeof detail === "string" ? detail : detail?.message;
+      return res.status(error.response?.status || 503).json({
+        success: false,
+        message: message || "Road routing is unavailable. This day was not changed.",
+      });
+    }
+    const staticPuneRoute = result?.matrix?.provider === "static_pune_demo";
+    if (!result || !Array.isArray(result.stops) || (result.stops.length > 1 && !result.geometry && !staticPuneRoute)) {
+      return res.status(502).json({ success: false, message: "The route engine returned incomplete road data. This day was not changed." });
+    }
+    const byId = new Map(activities.map((activity) => [activity._id.toString(), activity]));
+    if (result.stops.length !== activities.length || result.stops.some((stop) => !byId.has(String(stop.stopId)))) {
+      return res.status(502).json({ success: false, message: "The route engine did not return every stop. This day was not changed." });
+    }
+
+    const updates = [];
+    for (const stop of result.stops) {
+      const activity = byId.get(String(stop.stopId));
+      updates.push({ activity, leg: stop });
+    }
+
+    let savedDay;
+    const savedActivities = [];
+    await session.withTransaction(async () => {
+      for (const [index, item] of updates.entries()) {
+        item.activity.routeOrder = index + 1;
+        item.activity.legDistanceKm = Number(item.leg.legDistanceKm || 0);
+        item.activity.legTravelMinutes = Number(item.leg.legTravelMinutes || 0);
+        await item.activity.save({ session });
+        savedActivities.push(item.activity);
+      }
+      day.startLocation = { address: start.formatted, latitude: start.latitude, longitude: start.longitude };
+      day.routeGeometry = result.geometry || null;
+      day.distanceKm = Number(result.distanceKm || 0);
+      day.travelMinutes = Number(result.drivingMinutes || 0);
+      day.routeProvider = result.matrix?.provider || "geoapify";
+      day.routeAlgorithm = "nearest_neighbor_2opt";
+      await day.save({ session });
+      savedDay = day.toObject();
+    });
+    return res.json({ success: true, day: { ...savedDay, activities: savedActivities } });
+  } catch (error) {
+    console.error("Day route replan failed:", error.message);
+    return res.status(error.statusCode || 500).json({ success: false, message: error.message || "Could not re-route this day." });
+  } finally {
+    await session.endSession();
   }
 };
 
@@ -2114,12 +1538,7 @@ if (deduplicated.length === 0) {
 
 
     const ranked =
-      rankPlaces(
-        filtered,
-        cityLat,
-        cityLon,
-        trip.tripType
-      );
+      rankPlaces(filtered, trip.tripType, Number(trip.budget));
 
 
     const usedActivities =
@@ -3784,9 +3203,7 @@ export const getTripItinerary = async (req, res) => {
               $in: itineraryIds,
             },
           })
-            .sort({
-              startTime: 1,
-            })
+            .sort({ routeOrder: 1, startTime: 1 })
             .lean()
         : [];
 

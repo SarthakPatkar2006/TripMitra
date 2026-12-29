@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { protect } from "../Middlewares/auth.middleware.js";
+import requireTripMember from "../Middlewares/requireTripMember.middleware.js";
 
 import {
   addExpense,
@@ -13,12 +14,14 @@ const router = Router();
 router.post(
   "/trips/:tripId/expenses",
   protect,
+  requireTripMember,
   addExpense
 );
 
 router.get(
   "/trips/:tripId/expenses",
   protect,
+  requireTripMember,
   getExpenses
 );
 

@@ -29,7 +29,7 @@ export default function ExpenseSummaryCards({ summary }) {
 
   const cards = [
     {
-      title: "Trip Budget",
+      title: "Shared Expense Limit",
       value: formatCurrency(budget),
       icon: Wallet,
       color: "blue",
@@ -41,7 +41,7 @@ export default function ExpenseSummaryCards({ summary }) {
       color: "red",
     },
     {
-      title: "Remaining",
+      title: "Limit Remaining",
       value: formatCurrency(remaining),
       icon: PiggyBank,
       color: remaining >= 0 ? "green" : "red",
@@ -53,25 +53,26 @@ export default function ExpenseSummaryCards({ summary }) {
       color: "purple",
     },
     {
-      title: "Per Person",
+      title: "Spent Per Member",
       value: formatCurrency(costPerPerson),
       icon: TrendingUp,
       color: "orange",
     },
   ];
+  const statusLabel = budgetStatus === "over_budget" ? "Limit reached" : budgetStatus === "near_limit" ? "Near limit" : "Within limit";
 
   return (
     <section className="summary-section">
       <div className="summary-header">
         <div>
-          <h2>Finance Overview</h2>
+          <h2>Shared Expense Overview</h2>
           <p>
-            Real-time overview of your trip budget and expenses.
+            Actual recorded expenses, the group limit, and current split totals.
           </p>
         </div>
 
         <span className={`budget-status ${budgetStatus}`}>
-          {budgetStatus.replace("_", " ")}
+          {statusLabel}
         </span>
       </div>
 

@@ -14,7 +14,8 @@ const formatCurrency = (amount = 0) =>
   new Intl.NumberFormat("en-IN", {
     style: "currency",
     currency: "INR",
-    maximumFractionDigits: 0,
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
   }).format(amount);
 
 export default function TripSettlements({
@@ -91,7 +92,6 @@ export default function TripSettlements({
 
   return (
     <section className="settlement-page">
-
       {/* Summary */}
 
       <div className="settlement-summary">
